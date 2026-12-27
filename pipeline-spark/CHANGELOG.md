@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.9.0
+
+- **The standalone REST submission API (`:6066`) is no longer published.** It
+  accepts a job and runs it, Spark standalone authenticates nobody, and it was
+  mapped to the host by default — which put arbitrary code execution on the
+  LAN for anything that could reach the port. Nothing in this repository has
+  ever used it: the DAGs go through Spark Connect on `:15002`, and a manual
+  client-mode `spark-submit` needs only the master RPC on `:7077`. Its own
+  port description said as much while publishing it anyway.
+- Map `6066/tcp` in the add-on's Network tab if you have a JVM cluster-mode
+  job that needs it. The 1.8.0 note about `:15002` having no authentication
+  applies here with more force.
+
 ## 1.8.0
 
 - New **No authentication** callout on the Connect server (`:15002`): nothing

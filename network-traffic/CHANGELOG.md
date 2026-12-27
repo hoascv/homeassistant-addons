@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.0
+
+- **The dashboard and its API were reachable from the LAN, not only through
+  ingress.** `host_network: true` means there is no Docker bridge between this
+  add-on and the network: the web server bound to every interface the host
+  has, and the only check in front of it was the ingress user-ID header —
+  which the caller writes itself. Anything on the network could send one made
+  up header and read capture status, pause the capture, or `POST
+  /api/clear-datalake` and irreversibly delete this add-on's whole prefix in
+  MinIO. `config.yaml` publishes no port and DOCS.md said so, but on the host
+  network there was no port to publish and nothing the absence of one kept
+  out.
+- Requests are now refused unless they arrived across the Supervisor bridge
+  (`172.30.32.0/23`, plus loopback so the add-on still runs outside Home
+  Assistant), before any header is read. Ingress is unaffected.
+- A refused request is named in the add-on log, once per source address and
+  capped so nothing on the network can flood it. The bridge network is an
+  assumption about how ingress arrives; if it is ever wrong for an
+  installation, the log says which address was turned away rather than leaving
+  a silently unreachable add-on.
+- New **bind_address** option, default `0.0.0.0` — unchanged behaviour, since
+  that is the only bind known to reach ingress on every installation, and a
+  wrong one stops the add-on rather than degrading it. Set it to `172.30.32.1`
+  to close the port on the LAN outright instead of having it answer 403, once
+  you have confirmed ingress still opens.
+
 ## 0.4.0
 
 - The dashboard's "Danger zone" has a **Clear datalake data** button, for

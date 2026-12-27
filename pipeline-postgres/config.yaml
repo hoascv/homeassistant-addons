@@ -1,5 +1,5 @@
 name: "Pipeline Postgres"
-version: "1.5.0"
+version: "1.6.0"
 slug: "pipeline-postgres"
 description: "PostgreSQL 16 + TimescaleDB for the data-pipeline stack (also hosts Airflow's metadata database)"
 url: "https://github.com/hoascv/homeassistant-addons/tree/main/pipeline-postgres"
@@ -22,8 +22,15 @@ options:
   postgres_password: "changeme"
   postgres_db: "pipeline"
   airflow_db_password: "changeme"
-  sensor_test_db_password: "FbgaLYpHqkNHG6DkwFXZ"
-  hoas_admin_password: "master"
+  # Placeholders, like every other password here: this file is in a public
+  # repository, so a default that looks like a real secret is a published one
+  # — and both of these are reconciled on every start, so whatever you set in
+  # the Configuration tab takes effect on the next restart.
+  sensor_test_db_password: "changeme"
+  # Empty, as DOCS.md says: blank means no `hoas` role is created at all. It is
+  # a full SUPERUSER when it exists, which is not something to hand out by
+  # default to anyone who can read the repository this ships from.
+  hoas_admin_password: ""
   replication_user: "replicator"
   replication_password: "changeme"
   # Off by default on purpose: switching it on turns on archive_mode, and from

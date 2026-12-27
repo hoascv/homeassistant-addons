@@ -14,9 +14,11 @@ until you want table names instead of paths, or a standby.
 
 ## What it does
 
-- Starts a Spark **master** (RPC `:7077`, standalone REST submission API `:6066`,
-  web UI `:8082` on the host), one **worker** (web UI `:8083`), and a **Spark
-  Connect server** (`sc://…:15002`) whose application UI is on host port **4040**.
+- Starts a Spark **master** (RPC `:7077`, standalone REST submission API
+  `:6066` — in the container only, not published to the host; see the
+  networking note below — web UI `:8082` on the host), one **worker** (web UI
+  `:8083`), and a **Spark Connect server** (`sc://…:15002`) whose application
+  UI is on host port **4040**.
   The worker UI is 8083 *inside* the container as well as outside, unlike the
   master's 8080→8082: Spark builds links from its own view of itself and knows
   nothing of Home Assistant's port remapping, so a worker on a different
@@ -143,7 +145,11 @@ spark-submit --master spark://<host-ip>:7077 \
 > **Networking note:** Spark standalone across the add-on boundary uses the host
 > gateway (`172.30.32.1`). A client-mode submit needs only the master RPC port,
 > `7077` — the REST API on `6066` is for JVM jobs submitted in cluster mode and
-> is not used by the bundled DAGs.
+> is not used by the bundled DAGs, so it ships **unpublished**. Leave it that
+> way unless you have a cluster-mode job: that endpoint accepts a job and runs
+> it, Spark standalone authenticates no one, and publishing it hands remote code
+> execution to anything on your network. If you do need it, map `6066/tcp` in
+> the add-on's Network tab.
 >
 > Submitting from another machine takes one more thing than people expect: in
 > client mode the driver runs on *your* machine and the executors here connect

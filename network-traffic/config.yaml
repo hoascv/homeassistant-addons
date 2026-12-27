@@ -1,5 +1,5 @@
 name: "Network Traffic Monitor"
-version: "0.4.0"
+version: "0.5.0"
 slug: "network-traffic"
 description: "Full packet capture from the Home Assistant host, landed in the datalake for later investigation"
 url: "https://github.com/hoascv/homeassistant-addons/tree/main/network-traffic"
@@ -77,6 +77,14 @@ options:
   # installed on more than one host.
   capture_label: ""
   restrict_to_user_ids: ""
+  # Which of the host's interfaces the web server listens on. `host_network:
+  # true` means there is no Docker bridge between this add-on and the LAN, so
+  # 0.0.0.0 really is every interface the host has. Requests are refused unless
+  # they arrive from the Supervisor bridge regardless of this setting, so the
+  # default is safe; set it to 172.30.32.1 to close the port on the LAN as well
+  # rather than merely have it answer 403. Do that after checking that ingress
+  # still opens — a bind to an address the host does not have stops the add-on.
+  bind_address: "0.0.0.0"
 schema:
   capture_interfaces: "str"
   bpf_filter: "str?"
@@ -91,3 +99,4 @@ schema:
   datalake_retention_days: "int(0,3650)"
   capture_label: "str?"
   restrict_to_user_ids: "str?"
+  bind_address: "str"
