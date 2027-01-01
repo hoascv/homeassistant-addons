@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.25.0
+
+- **A charge that runs past midnight is now drawn on both days.** A session
+  was filed whole under the day the cable went in, and both the history chart
+  and the monthly roll-up bucketed on that single date. An overnight plug-in —
+  22:40 on the 30th, out at 11:33 on the 31st — put all 36.93 kWh on the 30th
+  and left the 31st reading zero. The charge was in the history the whole
+  time and the totals were right; the chart simply drew it on the wrong day,
+  which is the kind of wrong that is harder to notice than a missing row.
+
+  Each costing path now records which local day its energy fell on, and the
+  two aggregations add up those shares instead of the session total. Where
+  the hourly readings exist the split is measured. Where they do not it
+  follows the same even spread the cost does — a poor guess at when the
+  energy flowed, but a far better one than calling all of it the start day's.
+
+  The split is scaled to the session's own total before use, so day figures
+  always add up to the session figure even for a polled charge whose energy
+  was later topped up from Easee's record. A chart and a history that
+  disagreed would be a worse fault than the one this fixes.
+
+  A charge is still **counted** once, on the day it was plugged in. Splitting
+  the energy is honest; splitting the session count would turn one charge
+  into two because of where the clock happened to fall.
+
+  This needed 1.23.0's hourly readings to be worth doing properly, and a
+  backfill makes the split measured rather than estimated for past charges.
+
+- **The history chart no longer reports a cost that was never priced.** The
+  monthly roll-up has always refused to total a session whose cost covers
+  less energy than the session delivered; the daily chart had no such check.
+  Splitting made that gap worse, because apportioning scales the cost to the
+  session's energy — a cost priced for 10 kWh, stretched over 20, reported
+  twice the money that was actually priced and labelled it known. The chart
+  now refuses the same cases the monthly roll-up does. Reachable on the real
+  path, not only in theory: reconciliation raises a polled session's energy
+  to Easee's total and leaves the cost alone when the closing hour has no
+  price.
+
+- **Energy the polls missed is filed on the day its cost was charged to.**
+  Reconciliation tops a polled session up to Easee's energy total and prices
+  the difference at the hour the polls stopped in. The day split now follows
+  that same reasoning instead of re-spreading the difference over every day
+  that was polled. Where polling caught only the first evening of an
+  overnight charge, re-spreading put the whole charge back on the first day —
+  the very fault this release fixes, returning by another door.
+
+  A session topped up this way also stops describing its split as measured.
+  Inferring 33 kWh from a 20-minute sample may be the best available guess,
+  but it is not a reading, and the flag said it was.
+
 ## 1.24.0
 
 - **The charger is polled again.** 1.23.0 explained why the five-minute feed

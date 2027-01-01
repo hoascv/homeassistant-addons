@@ -132,6 +132,34 @@ Costing prefers them in that order: the polls where they exist, the hourly
 readings where they do not, and only failing both does it spread a session's
 energy evenly across the span and mark the cost an estimate.
 
+### A charge that runs past midnight
+
+A charge is listed under the day you plugged in, because that is how you think
+of it — one charge, one row, on the evening it started. The chart underneath
+is a different thing: it is a chart of days, and energy drawn at 3 a.m.
+belongs to the day it was drawn on.
+
+So the history lists an overnight charge once, on the day it began, while the
+chart and the monthly totals divide it across the days it actually ran over.
+Plug in at 22:40 and unplug at 11:33 the next morning and most of that energy
+lands on the second day, where it was used.
+
+How the division is made depends on what is known. With hourly readings it is
+measured. Without them it follows the same even spread the cost does, which is
+a guess at *when* the energy flowed — but a better one than the alternative,
+which was to call the whole charge the first day's and leave the second
+reading zero. Backfilling the hourly readings turns the guess into a
+measurement for past charges too.
+
+If the add-on was running but only caught part of a charge, the energy it
+did not see is placed on the day the polling stopped, which is the day its
+cost is charged to. That keeps the money and the energy on the same day, but
+it does mean an interrupted overnight charge can still show its second day
+light. Such a charge is marked as estimated rather than measured.
+
+The **session count** is not divided. One charge is one charge, whatever the
+clock did while it ran, so it is counted on the day it was plugged in.
+
 **Settings → Backfill hourly energy from Easee** fetches the readings for a
 past range, a month per request. With no range given it covers the stretch
 between the last polled sample and now. It is safe to run more than once: an
