@@ -110,8 +110,13 @@ Easee is read three ways, and they answer different questions.
 
 **The five-minute poll** gives a charge its shape as it happens — what the
 charger is doing right now, and how energy accumulated minute by minute. It is
-the only live one, and it is the one that breaks: it depends on an endpoint
-Easee can withdraw, which is exactly what happened on 1 September 2026.
+the only live one, and it is the one that breaks: it depends on whichever
+endpoint Easee currently serves charger state from, and they withdrew the
+previous one on 1 September 2026. Since 1.24.0 it reads per-field
+observations instead. Those report each field's *last* known value rather than
+a snapshot, so a reading that is more than three polling ticks old is
+discarded rather than stored — an offline charger produces a visible gap, not
+a phantom charging session.
 
 **The session record** is Easee's own history and the authority on how much
 energy a charge delivered. What it does not give is shape: `carConnected` and

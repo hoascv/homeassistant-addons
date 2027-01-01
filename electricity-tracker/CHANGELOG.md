@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.24.0
+
+- **The charger is polled again.** 1.23.0 explained why the five-minute feed
+  died — Easee withdrew `GET /api/chargers/{id}/state` on 1 September 2026 —
+  but only repaired the costing. This moves the poll to the observations
+  endpoint that replaced it. All five fields the add-on reads are device
+  observations, so nothing is lost; the op mode is the same integer and power
+  is still kW, so the mapping is unchanged.
+
+  Easee documents the `ids` parameter but not how several are separated, and a
+  separator they reject would come back as a subset rather than an error,
+  silently emptying whichever fields fell off. The response is therefore
+  checked against what was asked for, and anything missing is fetched one id
+  at a time.
+
+- **A charger that has gone quiet no longer reports last month as now.** The
+  new endpoint returns each field's *last reported* value, not a snapshot: a
+  charger off the network still answers, with whatever it last said. Every
+  reading now carries `observed_at`, the newest timestamp across its fields,
+  and one older than three polling ticks is refused rather than stored under
+  the current time — as is one with no timestamp at all, since an age that
+  cannot be judged is not an age that passes. A refused reading does not mark
+  the sync successful either, so the dashboard's silence warning keeps firing
+  instead of being reset by a poll that stored nothing.
+
+  Without this the old failure would have been replaced by a worse one: a gap
+  in the history is visible, whereas stale values stamped with the current
+  time read as a car charging right now and nothing downstream could tell.
+
 ## 1.23.0
 
 - **Charges the add-on did not watch live can now be costed properly.** Easee

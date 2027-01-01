@@ -1,7 +1,7 @@
 """Tests for how app.py consumes Easee: config parsing, token caching,
 charger discovery, and session-cost derivation from sessionEnergy deltas.
 The REST client itself is covered by test_easee.py."""
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import app as electricityapp
@@ -107,6 +107,10 @@ def test_sync_easee_writes_a_sample(conn, monkeypatch):
             "total_power_w": 7200.0,
             "session_energy_kwh": 1.5,
             "lifetime_energy_kwh": 500.0,
+            # Since the move to observations a reading has to say when it was
+            # taken, because the endpoint will happily serve one from months
+            # ago. A live charger's is from just now.
+            "observed_at": datetime.now(timezone.utc).isoformat(),
         },
     )
     electricityapp.sync_easee(
@@ -921,3 +925,67 @@ def test_the_plot_leaves_room_for_a_point_on_the_edge():
         js = handle.read()
     match = re.search(r"padRight = (\d+)", js)
     assert match and int(match.group(1)) >= 8
+
+
+# --- a reading that is not a reading of now ----------------------------------
+
+
+def _stub_charger(monkeypatch, observed_at):
+    monkeypatch.setattr(easee, "login", lambda *a, **k: {
+        "access_token": "acc-1", "refresh_token": "ref-1", "expires_at": 9999999999.0})
+    monkeypatch.setattr(easee, "get_chargers", lambda access_token: [{"id": "EH1"}])
+    monkeypatch.setattr(easee, "get_charger_state", lambda access_token, charger_id: {
+        "status": "CHARGING",
+        "total_power_w": 7200.0,
+        "session_energy_kwh": 1.5,
+        "lifetime_energy_kwh": 500.0,
+        "observed_at": observed_at,
+    })
+
+
+OPTS = {"easee_enabled": True, "easee_username": "u", "easee_password": "p"}
+
+
+def test_a_months_old_reading_is_not_written_as_a_current_sample(conn, monkeypatch):
+    """The observations endpoint returns each field's last reported value, so
+    a charger that fell off the network in September still answers — with
+    September's numbers. Storing those under today's timestamp would put a
+    fiction in the history that nothing downstream could detect, and it would
+    read on the dashboard as a car charging right now."""
+    old = datetime.now(timezone.utc) - timedelta(days=90)
+    _stub_charger(monkeypatch, old.isoformat())
+
+    electricityapp.sync_easee(conn, OPTS)
+
+    assert conn.execute("SELECT COUNT(*) AS n FROM easee_samples").fetchone()["n"] == 0
+    # And the sync has not marked itself successful, so the dashboard's
+    # silence warning still fires.
+    assert electricityapp._get_app_state(conn, "last_easee_sync") is None
+
+
+def test_a_reading_with_no_timestamp_is_refused(conn, monkeypatch):
+    _stub_charger(monkeypatch, None)
+    electricityapp.sync_easee(conn, OPTS)
+    assert conn.execute("SELECT COUNT(*) AS n FROM easee_samples").fetchone()["n"] == 0
+
+
+def test_a_slightly_late_reading_is_still_accepted(conn, monkeypatch):
+    """One missed poll must not throw the next reading away; the charger also
+    reports lazily while idle. The window is three ticks for that reason."""
+    recent = datetime.now(timezone.utc) - timedelta(
+        seconds=electricityapp.EASEE_OBSERVATION_MAX_AGE_SECONDS - 60)
+    _stub_charger(monkeypatch, recent.isoformat())
+
+    electricityapp.sync_easee(conn, OPTS)
+
+    assert conn.execute("SELECT COUNT(*) AS n FROM easee_samples").fetchone()["n"] == 1
+
+
+def test_the_stale_reading_is_noted_so_it_can_be_explained(conn, monkeypatch):
+    """Silently writing nothing is right, but silently knowing nothing is not:
+    the age of what the charger last said is the evidence that it is offline
+    rather than that the add-on is broken."""
+    old = datetime.now(timezone.utc) - timedelta(days=90)
+    _stub_charger(monkeypatch, old.isoformat())
+    electricityapp.sync_easee(conn, OPTS)
+    assert electricityapp._get_app_state(conn, "last_easee_stale_reading") is not None

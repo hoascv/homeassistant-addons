@@ -22,7 +22,7 @@ import eloverblik
 import saveeye
 import easee
 
-APP_VERSION = "1.23.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.24.0"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("ELECTRICITY_DB_PATH", "/data/electricity.db")
 OPTIONS_PATH = os.environ.get("ELECTRICITY_OPTIONS_PATH", "/data/options.json")
@@ -57,6 +57,14 @@ EASEE_HOURLY_SYNC_DAYS = 3
 # month; that is an observation, not a documented limit, so the chunk stays
 # comfortably under it rather than finding the edge in production.
 EASEE_HOURLY_CHUNK_DAYS = 28
+# How old a charger reading may be and still be written as a current sample.
+# The observations endpoint returns the *last reported* value per field, so a
+# charger that fell off the network a month ago still answers — cheerfully,
+# with last month's numbers. Three ticks of slack absorbs a missed poll or a
+# charger that reports lazily while idle; past that the reading is not a
+# reading of now, and storing it under the current timestamp would put a
+# fiction in the history that nothing downstream could detect.
+EASEE_OBSERVATION_MAX_AGE_SECONDS = 900
 
 app = Flask(__name__)
 
@@ -1355,10 +1363,18 @@ def _resolve_easee_charger_id(access_token, configured_charger_id):
     return charger_id
 
 
-def sync_easee(conn, options):
+def sync_easee(conn, options, now=None):
+    """One poll of the charger's live state.
+
+    Since 2026-09-01 this runs on Easee's observations endpoint, which reports
+    each field's last known value rather than a snapshot of now. A reading has
+    to prove it is current before it is stored: see
+    EASEE_OBSERVATION_MAX_AGE_SECONDS.
+    """
     cfg = get_easee_config(options)
     if not cfg["enabled"] or not cfg["username"] or not cfg["password"]:
         return
+    now = now or datetime.now(timezone.utc)
     try:
         access_token = _get_easee_access_token(cfg["username"], cfg["password"])
         charger_id = _resolve_easee_charger_id(access_token, cfg["charger_id"])
@@ -1369,6 +1385,21 @@ def sync_easee(conn, options):
     except easee.EaseeError as exc:
         _log(f"Easee sync failed: {exc}")
         return
+    observed_at = _parse_easee_stamp(state.get("observed_at"))
+    if observed_at is None:
+        _log("Easee sync: reading carries no timestamp, so its age cannot be "
+             "judged; not stored")
+        return
+    age = (now - observed_at).total_seconds()
+    if age > EASEE_OBSERVATION_MAX_AGE_SECONDS:
+        # Not an error and not worth a line every five minutes; the charger is
+        # simply not talking to Easee. The gap in the samples is the honest
+        # record of that, and the dashboard reports the silence from
+        # last_easee_sync.
+        _set_app_state(conn, "last_easee_stale_reading", observed_at.isoformat())
+        conn.commit()
+        return
+
     ts = _now_iso()
     conn.execute(
         "INSERT OR REPLACE INTO easee_samples "
