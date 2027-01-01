@@ -155,9 +155,23 @@ uploads normally afterward.
   confirmation at the API level; the dashboard's confirm dialog is the only
   thing standing between a call and a real, irreversible delete.
 
-Everything here requires Home Assistant's ingress — there is no published
-host port, since nothing outside this add-on needs to reach it directly; the
-data goes to MinIO, not out over an API.
+Everything here requires Home Assistant's ingress, and "requires" means two
+separate checks, because `host_network: true` makes the usual one insufficient.
+
+`config.yaml` publishes no port, but it has no port to publish: on the host
+network there is no Docker bridge to map through, so the web server binds
+straight onto the host's own interfaces, the LAN included. The ingress
+user-ID header is written by whoever sends the request, not proved by them,
+so on its own it would leave `POST /api/clear-datalake` — an irreversible
+delete of this add-on's whole prefix in MinIO — answering any machine on the
+network that sent one made-up header.
+
+So the add-on refuses anything that did not arrive across the Supervisor
+bridge (`172.30.32.0/23`, plus loopback for running it outside Home
+Assistant) before it reads any header at all. That is what makes the port
+safe to leave open. If you would rather it were not open, set `bind_address`
+to `172.30.32.1` — check that ingress still opens afterwards, since a bind to
+an address the host does not have stops the add-on rather than degrading it.
 
 ## Permissions
 

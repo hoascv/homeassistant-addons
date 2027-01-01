@@ -370,3 +370,108 @@ def test_uptime_reads_in_the_largest_sensible_unit():
 
 def test_no_uptime_is_a_dash_not_a_zero():
     assert app_module.uptime(None) == "—"
+
+
+# --- The source-network gate ---
+#
+# host_network: true binds this add-on to the host's own interfaces, so the
+# ingress header alone would let anything on the LAN clear the datalake with
+# one curl. These cover the check that runs before any header is read.
+
+
+def test_a_lan_address_is_refused_even_with_a_valid_looking_header(monkeypatch):
+    monkeypatch.setattr(app_module, "_options", {"restrict_to_user_ids": ""})
+    monkeypatch.setattr(app_module, "_capture", FakeCapture())
+    monkeypatch.setattr(app_module, "_lifecycle", FakeLifecycle())
+    resp = _client().get(
+        "/api/status",
+        headers={"X-Remote-User-ID": "whatever-i-like"},
+        environ_overrides={"REMOTE_ADDR": "192.168.1.50"},
+    )
+    assert resp.status_code == 403
+    assert resp.get_json()["error"] == "forbidden"
+
+
+def test_the_destructive_route_is_refused_from_the_lan(monkeypatch):
+    """The one that matters: clear-datalake is irreversible, and before the
+    source check a single forged header reached it."""
+    lifecycle = FakeLifecycle()
+    monkeypatch.setattr(app_module, "_options", {"restrict_to_user_ids": ""})
+    monkeypatch.setattr(app_module, "_lifecycle", lifecycle)
+    resp = _client().post(
+        "/api/clear-datalake",
+        headers={"X-Remote-User-ID": "x"},
+        environ_overrides={"REMOTE_ADDR": "10.0.0.7"},
+    )
+    assert resp.status_code == 403
+    assert lifecycle.clear_called is False
+
+
+def test_the_supervisor_bridge_is_allowed(monkeypatch):
+    monkeypatch.setattr(app_module, "_options", {"restrict_to_user_ids": ""})
+    monkeypatch.setattr(app_module, "_capture", FakeCapture())
+    monkeypatch.setattr(app_module, "_lifecycle", FakeLifecycle())
+    resp = _client().get(
+        "/api/status",
+        headers={"X-Remote-User-ID": "abc123"},
+        environ_overrides={"REMOTE_ADDR": "172.30.32.2"},
+    )
+    assert resp.status_code == 200
+
+
+def test_the_source_check_runs_before_the_header_check(monkeypatch):
+    """A LAN caller gets 403 and not the 401 that would tell it a header is
+    all that is missing."""
+    monkeypatch.setattr(app_module, "_options", {"restrict_to_user_ids": ""})
+    resp = _client().get(
+        "/api/status", environ_overrides={"REMOTE_ADDR": "192.168.1.50"}
+    )
+    assert resp.status_code == 403
+
+
+def test_from_supervisor_accepts_the_bridge_and_loopback():
+    assert app_module._from_supervisor("172.30.32.1") is True
+    assert app_module._from_supervisor("172.30.32.2") is True
+    assert app_module._from_supervisor("172.30.33.200") is True  # /23, not /24
+    assert app_module._from_supervisor("127.0.0.1") is True
+    assert app_module._from_supervisor("::1") is True
+
+
+def test_from_supervisor_refuses_the_lan_and_nonsense():
+    assert app_module._from_supervisor("192.168.1.50") is False
+    assert app_module._from_supervisor("172.30.34.1") is False  # just past /23
+    assert app_module._from_supervisor("8.8.8.8") is False
+    assert app_module._from_supervisor(None) is False
+    assert app_module._from_supervisor("") is False
+    assert app_module._from_supervisor("not-an-address") is False
+
+
+def test_bind_address_defaults_to_every_interface(monkeypatch):
+    """The gate above is what keeps the LAN out; the default bind stays wide so
+    that ingress works on every installation. Narrowing it is opt-in."""
+    monkeypatch.setattr(app_module, "OPTIONS_PATH", "/nonexistent/options.json")
+    assert app_module.load_options()["bind_address"] == "0.0.0.0"
+
+
+def test_a_refused_source_is_named_in_the_log_once(monkeypatch, capsys):
+    """If the bridge-network assumption is ever wrong for an installation, the
+    add-on goes quiet — the log saying which address was turned away is what
+    makes that diagnosable rather than just broken."""
+    monkeypatch.setattr(app_module, "_options", {"restrict_to_user_ids": ""})
+    monkeypatch.setattr(app_module, "_refused_sources", set())
+    client = _client()
+    for _ in range(3):
+        client.get("/api/status", environ_overrides={"REMOTE_ADDR": "192.168.1.50"})
+    out = capsys.readouterr().out
+    assert out.count("192.168.1.50") == 1
+    assert "did not come through" in out
+
+
+def test_the_refusal_log_cannot_be_flooded_from_the_network(monkeypatch, capsys):
+    monkeypatch.setattr(app_module, "_options", {"restrict_to_user_ids": ""})
+    monkeypatch.setattr(app_module, "_refused_sources", set())
+    monkeypatch.setattr(app_module, "_REFUSED_LOG_CAP", 3)
+    client = _client()
+    for n in range(10):
+        client.get("/api/status", environ_overrides={"REMOTE_ADDR": f"192.168.1.{n}"})
+    assert len(app_module._refused_sources) == 3

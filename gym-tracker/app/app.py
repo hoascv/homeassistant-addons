@@ -22,7 +22,7 @@ from flask import Flask, Response, g, jsonify, render_template, request, send_fi
 import garmin_client
 import meals
 
-APP_VERSION = "1.64.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.64.1"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("GYM_DB_PATH", "/data/gym.db")
 OPTIONS_PATH = os.environ.get("GYM_OPTIONS_PATH", "/data/options.json")
@@ -435,6 +435,24 @@ class _AttributedConnection(sqlite3.Connection):
         except sqlite3.OperationalError:
             pass  # change_log not created yet, i.e. the very first init_db
         super().commit()
+
+
+# Note on what is deliberately NOT set here, since Detection Hub's store.py does
+# set it: this database stays on the rollback journal rather than WAL.
+#
+# `busy_timeout` needs nothing either way — Python's sqlite3.connect defaults
+# `timeout` to 5.0, so it is already 5000 ms, not the C library's own 0.
+#
+# WAL would buy a little: on the rollback journal a commit and a read still take
+# turns, so the background loop landing rows is a brief stall for a page load.
+# But it would also oblige two things this add-on does not currently do —
+# /api/restore replaces the database file without removing the `-wal`/`-shm`
+# beside it, which under WAL risks recovering the old log over the restored
+# file, and nothing here checkpoints, so Home Assistant's own backup could copy
+# a database and a log that disagree. Detection Hub pays both of those costs
+# because it has a camera worker per stream writing at once. Here the
+# contention was never the journal mode: it was one transaction held open
+# across a sync's worth of HTTP calls, which _garmin_do_sync no longer does.
 
 
 def get_db():
@@ -1944,6 +1962,9 @@ def _garmin_sync_heart_rates(conn, client, today, device_upload):
     # heart-rate call, and the re-read of older sessions must not turn a routine
     # sync into a hundred requests.
     for day in sorted(wanted, reverse=True)[:GARMIN_HR_RESCOPE_DAYS_PER_SYNC]:
+        # Each iteration can fetch a day's series, so the previous day's updates
+        # are committed rather than held under the write lock across that call.
+        conn.commit()
         ids = wanted[day]
         # Sessions are built from every exercise logged that day, not only the
         # ones missing a heart rate, so a session's extent is the real one.
@@ -2014,7 +2035,22 @@ def _garmin_do_sync(conn):
     """Refresh the trailing GARMIN_SYNC_DAYS of wellness data, chase any holes
     behind that window, pull activities over the whole span, and fill in heart
     rate for logged exercises (idempotent upserts). Records the last-sync
-    timestamp; on failure records the error and re-raises."""
+    timestamp; on failure records the error and re-raises.
+
+    Committed in stages rather than once at the end. SQLite takes the write lock
+    at a connection's first write and holds it until commit, so a single
+    transaction around the whole function held it across every HTTP call in
+    here — seven days of wellness, up to ten backfill days, the activities
+    call, and eight heart-rate calls. Anything the person did in the app
+    meanwhile waited on it and then failed: Python's sqlite3 gives a 5-second
+    busy timeout, and this routinely runs longer than that, so logging a
+    workout mid-sync hung for five seconds and raised "database is locked".
+
+    Staged commits also mean a sync that dies on day five keeps days one to
+    four. Every write in here is an idempotent upsert, so the next run redoes
+    the window regardless and there is nothing to be gained by holding it all
+    back.
+    """
     try:
         client = garmin_client.get_client()
         today = date.today()
@@ -2027,6 +2063,7 @@ def _garmin_do_sync(conn):
             d = (start + timedelta(days=offset)).isoformat()
             if _garmin_sync_one_day(conn, client, d, device_upload):
                 days += 1
+            conn.commit()  # before the next day's fetch, not after all of them
         backfilled = 0
         holes = _garmin_backfill_days(
             conn, today, device_upload, get_garmin_config()["backfill_days"]
@@ -2034,12 +2071,16 @@ def _garmin_do_sync(conn):
         for d in holes:
             if _garmin_sync_one_day(conn, client, d, device_upload):
                 backfilled += 1
+            conn.commit()
         # One activities call covering the refresh window and any holes: they
         # are keyed by Garmin's own id, so a wider range just re-upserts.
         act_start = min([start.isoformat()] + holes)
         activities = garmin_client.fetch_activities(client, act_start, today.isoformat())
         for a in activities:
             _garmin_upsert_activity(conn, a)
+        # No network call between these writes, so one commit covers them, and
+        # it has to land before the heart-rate pass starts fetching.
+        conn.commit()
         heart_rates = _garmin_sync_heart_rates(conn, client, today, device_upload)
         conn.commit()
         _set_app_state(conn, "garmin_last_sync", datetime.now().isoformat(timespec="seconds"))

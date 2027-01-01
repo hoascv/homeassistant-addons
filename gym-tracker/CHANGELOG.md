@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.64.1
+
+- **Fixed: logging anything while Garmin was syncing hung for five seconds and
+  then failed.** SQLite takes the write lock at a connection's first write and
+  holds it until commit, and the sync committed once, at the very end — so a
+  single transaction spanned every HTTP call it made: seven days of wellness
+  data, up to ten backfill days, the activities call, and up to eight
+  heart-rate days. Python's sqlite3 allows a 5-second wait for a lock, which a
+  sync comfortably outlasts, so a weigh-in or a workout saved in that window
+  waited the five seconds out and raised "database is locked".
+- The sync now commits between fetches — after each wellness day, each
+  backfill day, the activities batch, and each heart-rate day — so the lock is
+  held for a write at a time instead of for the length of a sync. Nothing about
+  what it stores changes.
+- A sync that fails partway now keeps the days it already fetched rather than
+  relying on the error path's own commit to carry them, which is how that
+  happened to work before. Every write in the sync is an idempotent upsert, so
+  the next run redoes the window either way.
+
 ## 1.64.0
 
 - **Progress photos.** A new card on Home: add a photo, tag it **front**, **side**

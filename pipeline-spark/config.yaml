@@ -1,5 +1,5 @@
 name: "Pipeline Spark"
-version: "1.8.0"
+version: "1.9.0"
 slug: "pipeline-spark"
 description: "Apache Spark 4.1 single-node cluster (master + worker) for the data-pipeline stack"
 url: "https://github.com/hoascv/homeassistant-addons/tree/main/pipeline-spark"
@@ -10,14 +10,21 @@ boot: manual
 init: false
 ports:
   7077/tcp: 7077
-  6066/tcp: 6066
+  # Unpublished by default. The standalone REST submission API takes a job and
+  # runs it, and Spark standalone authenticates nobody — publishing it puts
+  # arbitrary code execution on the LAN for anything that can reach the port.
+  # Nothing in this repository uses it: the DAGs go through Spark Connect on
+  # 15002 and a manual spark-submit in client mode needs only 7077. Map it to
+  # 6066 if you have a JVM cluster-mode job that needs it, and know what you are
+  # opening when you do.
+  6066/tcp: null
   15002/tcp: 15002
   8080/tcp: 8082
   8083/tcp: 8083
   4040/tcp: 4040
 ports_description:
   7077/tcp: "Spark master RPC (spark://…:7077)"
-  6066/tcp: "Standalone REST submission API (JVM cluster-mode jobs only; the bundled DAGs don't use it)"
+  6066/tcp: "Standalone REST submission API — unauthenticated code execution if published; nothing here uses it"
   15002/tcp: "Spark Connect (sc://…:15002) — how Airflow submits jobs"
   8080/tcp: "Spark master web UI"
   8083/tcp: "Spark worker web UI — the same number inside and out, so the master's Workers link resolves"

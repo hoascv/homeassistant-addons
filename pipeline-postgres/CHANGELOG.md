@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.6.0
+
+- **sensor_test_db_password shipped with a real-looking secret as its
+  default**, in a repository that is public — so on any install that never
+  changed it, the `sensor_test` role's password was readable by anyone who
+  could read this file. It is now `changeme`, like every other password
+  default here. If you are running an install from 1.4.0 or later, rotate it
+  in the Configuration tab; the role's password is reconciled on every start,
+  so a restart is all it takes.
+- **hoas_admin_password now defaults to empty**, which DOCS.md always said it
+  did. It defaulted to `master`, so every new install got a `hoas` role with
+  `SUPERUSER` and a four-letter password nobody chose. An install that already
+  set a value keeps it — this only changes what a fresh one starts from.
+
 ## 1.5.0
 
 - New **`hoas`** superuser role for external DB-admin tools (pgAdmin, DBeaver,
