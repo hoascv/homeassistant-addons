@@ -140,6 +140,64 @@ def test_summary_savings_given_away_false_counts_normally(client):
     assert body["savings_total"] == 6 * 2.5
 
 
+def test_summary_savings_excludes_broken_eggs(client):
+    """A broken egg kept nothing off the shopping list — you still have to buy
+    one. Counting it as a saving would pay you for the breakage."""
+    client.post("/api/log", json={"type": "used", "count": 6})
+    client.post("/api/log", json={"type": "used", "count": 2, "broken": True})
+    body = client.get("/api/summary").get_json()
+    assert body["savings_month"] == 6 * 2.5
+    assert body["savings_total"] == 6 * 2.5
+
+
+def test_summary_savings_excludes_corrections(client):
+    """A correction says the eggs were never there. Nothing was eaten, so
+    nothing was saved."""
+    client.post("/api/log", json={"type": "used", "count": 6})
+    client.post("/api/log", json={"type": "used", "count": 3, "correction": True})
+    body = client.get("/api/summary").get_json()
+    assert body["savings_month"] == 6 * 2.5
+    assert body["savings_total"] == 6 * 2.5
+
+
+def test_summary_broken_eggs_still_reduce_eggs_available(client):
+    """The egg is gone whatever became of it, and that is the whole point of
+    logging the breakage rather than leaving it in the count."""
+    client.post("/api/log", json={"type": "egg", "count": 20})
+    client.post("/api/log", json={"type": "used", "count": 2, "broken": True})
+    body = client.get("/api/summary").get_json()
+    assert body["eggs_available"] == 18
+    assert body["savings_total"] == 0
+
+
+def test_summary_a_correction_reduces_eggs_available(client):
+    client.post("/api/log", json={"type": "egg", "count": 20})
+    client.post("/api/log", json={"type": "used", "count": 3, "correction": True})
+    body = client.get("/api/summary").get_json()
+    assert body["eggs_available"] == 17
+    assert body["savings_total"] == 0
+
+
+def test_summary_broken_and_correction_false_count_normally(client):
+    """An explicit no is not a yes. Saving the sheet with the boxes untouched
+    sends false, not null, and that must stay an ordinary omelette."""
+    client.post(
+        "/api/log",
+        json={"type": "used", "count": 6, "given_away": False,
+              "broken": False, "correction": False},
+    )
+    body = client.get("/api/summary").get_json()
+    assert body["savings_total"] == 6 * 2.5
+
+
+def test_summary_net_with_savings_ignores_broken_eggs(client):
+    """The tile is built on the same figure, so it has to move with it."""
+    client.post("/api/log", json={"type": "used", "count": 4})
+    client.post("/api/log", json={"type": "used", "count": 4, "broken": True})
+    body = client.get("/api/summary").get_json()
+    assert body["net_with_savings_total"] == body["net_total"] + 4 * 2.5
+
+
 # --- net once the eggs you ate count as money not spent ------------------------
 
 

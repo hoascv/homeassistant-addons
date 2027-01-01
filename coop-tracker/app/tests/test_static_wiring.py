@@ -82,3 +82,39 @@ def test_the_finance_chart_shares_the_trends_request():
     are showing."""
     assert "renderFinanceChart(data)" in JS
     assert 'fetch("api/finance' not in JS and "fetch(`api/finance" not in JS
+
+
+# --- what became of a used egg ------------------------------------------------
+
+
+def test_the_used_sheet_offers_broken_and_correction_beside_given_away():
+    """Three boxes, not a three-way control: the ordinary entry ticks none of
+    them, and a control with a default would put a word on that entry anyway."""
+    for box_id in ("used-given-away", "used-broken", "used-correction"):
+        assert f'id="{box_id}"' in JS
+
+
+def test_the_three_used_boxes_clear_each_other():
+    """An egg meets one end, not two. Without this a single entry could claim
+    it was both given away and broken, and the history would have to pick."""
+    block = JS[JS.index('"used-given-away", "used-broken", "used-correction"'):]
+    assert "other.checked = false" in block[:600]
+
+
+def test_the_used_payload_sends_all_three_flags():
+    """A box nobody reads is worse than no box — it looks saved and isn't."""
+    block = JS[JS.index('currentType === "used"'):]
+    for field in ("payload.given_away", "payload.broken", "payload.correction"):
+        assert field in block[:800]
+
+
+def test_history_does_not_call_a_breakage_or_a_correction_used():
+    """Nothing was eaten in either case, and the line people read back months
+    later is the only place that distinction survives."""
+    block = JS[JS.index("entry.broken) title"):]
+    assert "broken`" in block[:400]
+    assert "correction`" in block[:400]
+
+
+def test_the_checkbox_row_the_used_sheet_emits_is_styled():
+    assert "field-checkbox" in CSS

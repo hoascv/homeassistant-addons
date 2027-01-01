@@ -80,3 +80,21 @@ def test_export_rows_ordered_by_ts_ascending(client):
     header, *rows = _parse_csv(client.get("/api/export.csv"))
     ts_col = header.index("ts")
     assert [r[ts_col] for r in rows] == sorted(r[ts_col] for r in rows)
+
+
+def test_export_carries_the_broken_and_correction_flags(client):
+    """The export mirrors the table, so a new column has to reach the CSV or
+    the spreadsheet quietly loses what became of those eggs."""
+    client.post("/api/log", json={"type": "used", "count": 2, "broken": True})
+    client.post("/api/log", json={"type": "used", "count": 3, "correction": True})
+    client.post("/api/log", json={"type": "used", "count": 1})
+
+    header, *rows = _parse_csv(client.get("/api/export.csv"))
+    col = {name: i for i, name in enumerate(header)}
+    assert "broken" in col and "correction" in col
+
+    by_count = {row[col["count"]]: row for row in rows}
+    assert by_count["2"][col["broken"]] == "1"
+    assert by_count["2"][col["correction"]] == ""
+    assert by_count["3"][col["correction"]] == "1"
+    assert by_count["1"][col["broken"]] == ""
