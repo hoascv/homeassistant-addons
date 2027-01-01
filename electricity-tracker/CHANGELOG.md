@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.26.0
+
+- **Energy the polls missed is spread across the time it could have been
+  drawn in, and priced hour by hour.** 1.25.0 filed it all at the hour
+  polling stopped, to keep it on the same day as its cost. That reasoning
+  holds when the polls ran to within a tick of the unplug, and fails in the
+  only case where the missing amount is ever large: polling stopping partway
+  through a charge. Then the closing hour is where the *record* ends, not
+  where the current flowed.
+
+  An overnight charge polled until 23:00 and unplugged at 11:33 had eleven
+  hours of charging after its last sample. Billing all of it at the 23:00
+  rate, on the previous day, was wrong twice over — and left the second day
+  of the charge reading zero, which is the fault 1.25.0 set out to fix,
+  arriving by another door.
+
+  The unplug time was already to hand in the reconciliation. The tail is now
+  spread across the span from the last poll to it, exactly as a charge
+  nothing watched at all is handled, so it lands on the days it can actually
+  have been drawn on and is priced at each of their rates. Evenly, because
+  nothing knows its shape — the honest admission is the estimated flag, not
+  a pretence of precision.
+
+  Where there is no unplug time, or it is no later than the last poll, the
+  closing-hour behaviour remains as the fallback.
+
+  With the poll healthy this moves nothing: the gap is a few minutes of
+  charging. It matters when the poll stops mid-charge, which is what it did
+  for four months.
+
 ## 1.25.0
 
 - **A charge that runs past midnight is now drawn on both days.** A session

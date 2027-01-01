@@ -392,3 +392,136 @@ def test_reconcile_does_not_inflate_the_days_the_polls_did_cover():
     by_day = {p["day"]: p["kwh"] for p in et._session_days(merged)}
     assert by_day["2026-12-30"] == pytest.approx(4.0)
     assert by_day["2026-12-31"] == pytest.approx(21.0)
+
+
+# --- the unpolled tail, spread over the span it actually covers -------------
+#
+# The case the first round of these tests missed entirely: a polled session
+# that ENDS ON A DIFFERENT LOCAL DAY from the unplug. Every tail test above
+# either ends on the same day as the unplug or already starts on the second
+# one, so the prefix case — polls stopping partway through an overnight
+# charge, which is the only case where `missing` is ever large — went
+# unexercised while reading as though it were covered.
+
+def _unplug(text):
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+def _prefix_session():
+    """Polls stop at 23:00 local on the 30th; the car is unplugged at 11:33
+    the next morning. 3.82 kWh seen, 36.93 kWh actually delivered."""
+    return {"day": "2026-12-30", "energy_kwh": 3.82, "cost_dkk": 5.12,
+            "cost_covers_kwh": 3.82, "cost_is_partial": False,
+            "ended_at": "2026-12-30T22:00:00+00:00",
+            "daily": [{"day": "2026-12-30", "kwh": 3.82, "cost": 5.12}],
+            "daily_is_estimated": False}
+
+
+def test_tail_reaches_the_day_the_polls_never_saw():
+    merged = et._reconcile_one(
+        _prefix_session(),
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-31T10:33:00")},
+        lambda _h: 1.34)
+    by_day = {p["day"]: p["kwh"] for p in et._session_days(merged)}
+    assert by_day["2026-12-31"] > 30.0
+    assert by_day["2026-12-30"] == pytest.approx(6.46, abs=0.05)
+
+
+def test_tail_spread_still_sums_to_the_merged_total():
+    merged = et._reconcile_one(
+        _prefix_session(),
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-31T10:33:00")},
+        lambda _h: 1.34)
+    assert sum(p["kwh"] for p in et._session_days(merged)) == pytest.approx(36.93, abs=0.01)
+
+
+def test_tail_is_priced_hour_by_hour_not_all_at_the_closing_rate():
+    # Cheap overnight, dear in the morning. Billing the whole tail at the
+    # 23:00 rate would come to missing * 0.10.
+    def price(hour):
+        return 0.10 if hour.astimezone(et.LOCAL_TZ).hour < 6 else 3.00
+    merged = et._reconcile_one(
+        _prefix_session(),
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-31T10:33:00")},
+        price)
+    missing = 36.93 - 3.82
+    assert merged["cost_dkk"] > 5.12 + missing * 0.10 * 1.5
+
+
+def test_tail_spread_marks_the_split_estimated():
+    merged = et._reconcile_one(
+        _prefix_session(),
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-31T10:33:00")},
+        lambda _h: 1.34)
+    assert merged["daily_is_estimated"] is True
+
+
+def test_tail_spread_does_not_disturb_the_polled_days_own_energy():
+    # The 3.82 kWh actually metered on the 30th stays; only the tail's share
+    # of that day is added on top.
+    merged = et._reconcile_one(
+        _prefix_session(),
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-31T10:33:00")},
+        lambda _h: 1.34)
+    by_day = {p["day"]: p["kwh"] for p in et._session_days(merged)}
+    assert by_day["2026-12-30"] > 3.82
+
+
+def test_tail_falls_back_to_the_closing_hour_with_no_unplug_time():
+    merged = et._reconcile_one(
+        _prefix_session(), {"energy_kwh": 36.93, "_end": None}, lambda _h: 1.34)
+    assert [p["day"] for p in et._session_days(merged)] == ["2026-12-30"]
+    assert sum(p["kwh"] for p in et._session_days(merged)) == pytest.approx(36.93)
+
+
+def test_tail_falls_back_when_the_unplug_is_not_after_the_last_poll():
+    merged = et._reconcile_one(
+        _prefix_session(),
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-30T21:00:00")},
+        lambda _h: 1.34)
+    assert [p["day"] for p in et._session_days(merged)] == ["2026-12-30"]
+
+
+def test_tail_with_unpriced_hours_keeps_the_energy_and_flags_partial_cost():
+    merged = et._reconcile_one(
+        _prefix_session(),
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-31T10:33:00")},
+        lambda _h: None)
+    assert merged["energy_kwh"] == pytest.approx(36.93)
+    assert merged["cost_is_partial"] is True
+    by_day = {p["day"]: p["kwh"] for p in et._session_days(merged)}
+    assert by_day["2026-12-31"] > 30.0
+
+
+def test_an_unpriced_tail_is_kept_out_of_the_daily_cost():
+    session = _prefix_session()
+    merged = et._reconcile_one(
+        session,
+        {"energy_kwh": 36.93, "_end": _unplug("2026-12-31T10:33:00")},
+        lambda _h: None)
+    rows = et.easee_daily_charging([merged], today=date(2026, 12, 31))
+    assert all(r["cost_known"] is False for r in rows if r["kwh"])
+
+
+# --- folding extra energy into a split --------------------------------------
+
+def test_daily_plus_merges_into_an_existing_day():
+    out = et._daily_plus([{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0}],
+                         [{"day": "2026-12-30", "kwh": 2.0, "cost": 2.0}])
+    assert out == [{"day": "2026-12-30", "kwh": 6.0, "cost": 6.0}]
+
+
+def test_daily_plus_opens_new_days_and_keeps_them_ordered():
+    out = et._daily_plus([{"day": "2026-12-31", "kwh": 4.0, "cost": 4.0}],
+                         [{"day": "2026-12-29", "kwh": 1.0, "cost": 1.0}])
+    assert [d["day"] for d in out] == ["2026-12-29", "2026-12-31"]
+
+
+def test_daily_plus_unpriced_addition_unprices_the_day():
+    out = et._daily_plus([{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0}],
+                         [{"day": "2026-12-30", "kwh": 2.0, "cost": None}])
+    assert out[0]["cost"] is None
+
+
+def test_daily_plus_has_nothing_to_fold_into_an_absent_split():
+    assert et._daily_plus(None, [{"day": "2026-12-30", "kwh": 2.0, "cost": 2.0}]) is None

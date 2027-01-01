@@ -151,11 +151,12 @@ which was to call the whole charge the first day's and leave the second
 reading zero. Backfilling the hourly readings turns the guess into a
 measurement for past charges too.
 
-If the add-on was running but only caught part of a charge, the energy it
-did not see is placed on the day the polling stopped, which is the day its
-cost is charged to. That keeps the money and the energy on the same day, but
-it does mean an interrupted overnight charge can still show its second day
-light. Such a charge is marked as estimated rather than measured.
+If the add-on was running but only caught part of a charge, the energy it did
+not see is spread across the time between its last reading and the unplug,
+and priced at the rates of those hours. So a charge the add-on stopped
+watching at midnight still reports energy on the following day, where it was
+drawn. Such a charge is marked as estimated rather than measured: the amount
+is Easee's, the timing within that stretch is an even guess.
 
 The **session count** is not divided. One charge is one charge, whatever the
 clock did while it ran, so it is counted on the day it was plugged in.
