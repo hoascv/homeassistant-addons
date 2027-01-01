@@ -47,7 +47,7 @@ def test_stats_empty_db(client):
     data = res.get_json()
     assert data["counts"] == {"prices": 0, "consumption": 0, "saveeye_samples": 0,
                               "easee_samples": 0, "easee_cloud_sessions": 0,
-                              "ev_trips": 0}
+                              "easee_hourly_energy": 0, "ev_trips": 0}
     assert data["total"] == 0
 
 
@@ -90,4 +90,4 @@ def test_export_shape(client):
     data = client.get("/api/export").get_json()
     assert set(data["tables"].keys()) == {
         "prices", "consumption", "saveeye_samples", "easee_samples",
-        "easee_cloud_sessions", "ev_trips"}
+        "easee_cloud_sessions", "easee_hourly_energy", "ev_trips"}

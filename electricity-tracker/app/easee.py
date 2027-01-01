@@ -254,3 +254,61 @@ def get_sessions(access_token, charger_id, from_dt, to_dt, timeout=30):
             "energy_kwh": energy,
         })
     return out
+
+
+def get_hourly_usage(access_token, charger_id, from_dt, to_dt, timeout=30):
+    """Energy the charger metered, hour by hour, between two instants.
+
+    The third source, and the only one that can answer "when did the current
+    actually flow" after the fact. `get_sessions` gives a session's total but
+    not its shape, so a twelve-hour plug-in that charged for two reads as a
+    twelve-hour trickle; the polled samples have the shape but are gone the
+    moment the sampler stops. This endpoint has both, from Easee's own meter,
+    and it can be asked about the past — which is what makes a gap in the
+    polled history recoverable rather than merely regrettable.
+
+    Path and parameter style from pyeasee's
+    `get_hourly_consumption_between_dates`. Easee documents `from`/`to` as
+    ISO8601 path parameters and the response as a bare array of
+    `{from, to, totalEnergy}`, where totalEnergy is kWh. pyeasee's docstring
+    says the range "seems to be" capped at a month, which is an observation
+    rather than a documented limit — callers should chunk and not rely on a
+    long range being honoured.
+
+    Returns `[{"from": str, "to": str, "energy_kwh": float}]`, oldest first,
+    skipping any entry without a start or a readable number. An hour Easee has
+    no figure for is absent rather than zero: nothing was measured, which is
+    not the same as nothing was delivered.
+    """
+    def _stamp(value):
+        if value.tzinfo is not None:
+            value = value.astimezone(datetime_timezone.utc).replace(tzinfo=None)
+        return value.strftime("%Y-%m-%dT%H:%M:%S")
+
+    body = _request(
+        f"/api/chargers/{charger_id}/usage/hourly/{_stamp(from_dt)}/{_stamp(to_dt)}",
+        access_token=access_token,
+        timeout=timeout,
+    )
+    if not isinstance(body, list):
+        return []
+
+    out = []
+    for entry in body:
+        if not isinstance(entry, dict):
+            continue
+        started = entry.get("from")
+        energy = entry.get("totalEnergy")
+        if not started or energy is None:
+            continue
+        try:
+            energy = float(energy)
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "from": started,
+            "to": entry.get("to") or None,
+            "energy_kwh": energy,
+        })
+    out.sort(key=lambda row: row["from"])
+    return out

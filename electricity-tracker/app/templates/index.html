@@ -329,6 +329,11 @@
     <h3>Easee connection</h3>
     <button type="button" class="btn-secondary full" id="easee-test-btn">Test Easee connection</button>
     <div id="easee-test-result"></div>
+    <p class="muted">Easee keeps hourly meter readings for about 13 months. Backfilling them
+      lets a charge that the add-on did not watch live be costed hour by hour instead of
+      averaged across the whole time the cable was plugged in.</p>
+    <button type="button" class="btn-secondary full" id="easee-backfill-btn">Backfill hourly energy from Easee</button>
+    <div id="easee-backfill-result"></div>
 
     <!-- For the questions the charts do not answer. Read-only: the connection
          behind it is opened mode=ro, so a write is refused by SQLite itself

@@ -741,7 +741,22 @@ function renderEasee(easee) {
   const empty = document.getElementById("easee-empty");
   if (!session) {
     empty.hidden = false;
-    document.getElementById("easee-status-pill").textContent = "no data yet";
+    // "No data yet" is true of a fresh install and equally true of a sampler
+    // that died four months ago, and those call for opposite reactions. The
+    // payload carries last_sync for exactly this case: a successful poll
+    // writes it and a failing one does not, so its age is how long the poll
+    // has been down. Reading it here is the difference between a dashboard
+    // that says nothing is wrong and one that says what is.
+    const since = easee.last_sync;
+    const silent = Boolean(since) && isStale(since);
+    const pill = document.getElementById("easee-status-pill");
+    pill.textContent = silent ? `no readings · last ${relTime(since)}` : "no data yet";
+    pill.classList.toggle("pill-stale", silent);
+    empty.textContent = silent
+      ? `No charger readings since ${relTime(since)}. The poll has stopped — the add-on log will say why, `
+        + `on a line beginning "Easee sync failed". Completed charges still arrive from Easee, but their `
+        + `cost is estimated until the hourly readings are backfilled.`
+      : "No charging session data yet.";
     document.getElementById("easee-power").textContent = "–";
     document.getElementById("easee-energy").textContent = "–";
     document.getElementById("easee-cost").textContent = "–";
@@ -1538,6 +1553,36 @@ function wireSettingsSheet() {
       result.textContent = `Restore failed: ${err.message}`;
     }
     e.target.value = "";
+  });
+
+  document.getElementById("easee-backfill-btn").addEventListener("click", async () => {
+    const btn = document.getElementById("easee-backfill-btn");
+    const out = document.getElementById("easee-backfill-result");
+    // No date range: the endpoint defaults to the stretch between the last
+    // polled sample and now, which is the hole by definition.
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = "Fetching from Easee…";
+    out.innerHTML = '<p class="muted">This asks Easee for one month at a time and can take a while.</p>';
+    try {
+      const res = await fetch("api/easee/backfill-hourly", { method: "POST" });
+      const data = await res.json();
+      if (data.ok) {
+        out.innerHTML = `<p>Stored ${data.hours} hourly readings across ${data.chunks} request(s). `
+          + "Charging costs are recalculated from them the next time the history loads.</p>";
+      } else if (data.hours) {
+        // A partial fill is kept, so say what survived rather than only what broke.
+        out.innerHTML = `<p class="muted">Stopped after ${data.hours} readings: `
+          + `${escapeHtml(data.error || "unknown error")}. What was fetched is saved; run it again to continue.</p>`;
+      } else {
+        out.innerHTML = `<p class="muted">${escapeHtml(data.error || "Backfill failed.")}</p>`;
+      }
+    } catch (err) {
+      out.innerHTML = `<p class="muted">${escapeHtml(err.message)}</p>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   });
 
   document.getElementById("easee-test-btn").addEventListener("click", async () => {

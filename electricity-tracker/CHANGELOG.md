@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.23.0
+
+- **Charges the add-on did not watch live can now be costed properly.** Easee
+  withdrew the charger-state endpoint this add-on polls every five minutes on
+  1 September 2026; the request has returned 403 ever since, and because the
+  failure is caught and logged the rest of the add-on carried on as if nothing
+  were wrong. Completed charges kept arriving from Easee's session record, but
+  a session total has no shape, so each one was costed by spreading its energy
+  evenly from plug-in to unplug — pricing the nine hours a car sat idle
+  overnight at the same rate as the three it actually drew.
+
+  Easee keeps hourly meter readings for about thirteen months and still serves
+  them. The add-on now fetches them on the same slow schedule as the session
+  history, and costs a charge hour by hour from what the meter recorded rather
+  than from an assumption. **Settings → Backfill hourly energy from Easee**
+  fills in the past: it defaults to the stretch between the last polled sample
+  and now, which is exactly the hole. A cost derived this way is no longer
+  flagged as an estimate.
+
+  Easee's session total is still the authority on how much was delivered; the
+  hourly readings say when, and `metered_kwh` reports what they summed to so a
+  disagreement between the two is visible rather than reconciled away.
+
+- **A poll that has stopped no longer reads as a charger that is idle.** With
+  no readings at all the card said "no data yet", which is equally true of a
+  fresh install and of a feed that died four months ago. It now reports how
+  long it has been silent and where to look. The figure it needs was already
+  in the API response and had never been read.
+
 ## 1.22.0
 
 - **An estimate covering a gap now says so.** A day could read 24/24 hours and

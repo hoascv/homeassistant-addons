@@ -22,7 +22,7 @@ import eloverblik
 import saveeye
 import easee
 
-APP_VERSION = "1.22.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.23.0"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("ELECTRICITY_DB_PATH", "/data/electricity.db")
 OPTIONS_PATH = os.environ.get("ELECTRICITY_OPTIONS_PATH", "/data/options.json")
@@ -46,6 +46,17 @@ EASEE_SESSIONS_SYNC_INTERVAL_SECONDS = 3600
 # session that was still running at the last sync gets its final energy and
 # unplug time filled in, and any gap from a restart heals on its own.
 EASEE_SESSIONS_SYNC_DAYS = 35
+# Easee's hourly meter readings, on the same slow schedule as the sessions for
+# the same reason. Only a short window is re-fetched each tick: an hour, once
+# settled, does not change, and the backfill endpoint exists for the rest.
+EASEE_HOURLY_SYNC_INTERVAL_SECONDS = 3600
+# Three days of overlap per tick. Easee revises recent hours as late readings
+# land, and a restart that costs a day heals without anyone noticing.
+EASEE_HOURLY_SYNC_DAYS = 3
+# Backfill chunk. pyeasee's docstring says the range "seems to be" capped at a
+# month; that is an observation, not a documented limit, so the chunk stays
+# comfortably under it rather than finding the edge in production.
+EASEE_HOURLY_CHUNK_DAYS = 28
 
 app = Flask(__name__)
 
@@ -353,6 +364,23 @@ def init_db():
             -- rather than accumulating a copy per sync — an ongoing session
             -- gets its end filled in by a later fetch.
             PRIMARY KEY (charger_id, connected_at)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS easee_hourly_energy (
+            charger_id TEXT NOT NULL,
+            -- The hour this energy was metered in, normalised to the top of
+            -- the hour in UTC, so a row is addressable without parsing
+            -- whatever form Easee returned it in.
+            hour_utc TEXT NOT NULL,
+            energy_kwh REAL NOT NULL,      -- Easee's own meter, per hour
+            fetched_at TEXT NOT NULL,
+            -- Re-fetching an hour corrects it in place. Easee revises recent
+            -- hours as late readings land, and a second row for the same hour
+            -- would double the day.
+            PRIMARY KEY (charger_id, hour_utc)
         )
         """
     )
@@ -1424,6 +1452,137 @@ def sync_easee_cloud_sessions(conn, options, now=None, force=False):
          f"{EASEE_SESSIONS_SYNC_DAYS} days")
 
 
+def _store_hourly_usage(conn, charger_id, rows, stamp):
+    """Write Easee's hourly readings, keyed on the top of the hour in UTC.
+
+    Normalising the key here rather than storing Easee's own string means a
+    re-fetch corrects an hour in place however they happened to format it that
+    day, and the costing side can look an hour up without parsing anything.
+    """
+    stored = 0
+    for row in rows:
+        hour = _parse_easee_stamp(row["from"])
+        if hour is None:
+            continue
+        key = hour.astimezone(timezone.utc).replace(
+            minute=0, second=0, microsecond=0).isoformat()
+        conn.execute(
+            "INSERT OR REPLACE INTO easee_hourly_energy "
+            "(charger_id, hour_utc, energy_kwh, fetched_at) VALUES (?, ?, ?, ?)",
+            (charger_id, key, row["energy_kwh"], stamp),
+        )
+        stored += 1
+    return stored
+
+
+def sync_easee_hourly(conn, options, now=None, force=False):
+    """Easee's hourly meter readings for the last few days.
+
+    The third source, and the one that survives the other two failing. The
+    polled sampler gives a charge its shape and stops the moment the add-on
+    cannot reach the charger; the session endpoint gives a total with no shape
+    at all. This gives shape after the fact, which is the only way a gap in the
+    polled history can ever be costed properly rather than averaged over.
+    """
+    cfg = get_easee_config(options)
+    if not cfg["enabled"] or not cfg["username"] or not cfg["password"]:
+        return
+
+    now = now or datetime.now(timezone.utc)
+    if not force:
+        last = _get_app_state(conn, "last_easee_hourly_sync")
+        if last:
+            try:
+                elapsed = (now - datetime.fromisoformat(last)).total_seconds()
+            except ValueError:
+                elapsed = None
+            if elapsed is not None and 0 <= elapsed < EASEE_HOURLY_SYNC_INTERVAL_SECONDS:
+                return
+
+    try:
+        access_token = _get_easee_access_token(cfg["username"], cfg["password"])
+        charger_id = _resolve_easee_charger_id(access_token, cfg["charger_id"])
+        if not charger_id:
+            return
+        rows = easee.get_hourly_usage(
+            access_token, charger_id, now - timedelta(days=EASEE_HOURLY_SYNC_DAYS), now
+        )
+    except easee.EaseeError as exc:
+        _log(f"Easee hourly sync failed: {exc}")
+        return
+
+    stamp = now.isoformat(timespec="seconds")
+    stored = _store_hourly_usage(conn, charger_id, rows, stamp)
+    _set_app_state(conn, "last_easee_hourly_sync", stamp)
+    conn.commit()
+    _log(f"Easee hourly energy: {stored} hours in the last {EASEE_HOURLY_SYNC_DAYS} days")
+
+
+def backfill_easee_hourly(conn, options, start, end, now=None):
+    """Fetch hourly readings across an arbitrary past range, in chunks.
+
+    Separate from the tick because it is a one-off repair, not upkeep: it exists
+    to fill a stretch where the polled sampler was down, and asking for four
+    months on the sampling schedule would be rude to an endpoint whose limits
+    Easee does not document. Returns a summary rather than raising, so a
+    partial fill reports what it got instead of losing it.
+    """
+    cfg = get_easee_config(options)
+    if not cfg["enabled"] or not cfg["username"] or not cfg["password"]:
+        return {"error": "Easee is not configured", "hours": 0, "chunks": 0}
+
+    now = now or datetime.now(timezone.utc)
+    stamp = now.isoformat(timespec="seconds")
+    try:
+        access_token = _get_easee_access_token(cfg["username"], cfg["password"])
+        charger_id = _resolve_easee_charger_id(access_token, cfg["charger_id"])
+        if not charger_id:
+            return {"error": "no charger found on this account", "hours": 0, "chunks": 0}
+    except easee.EaseeError as exc:
+        return {"error": str(exc), "hours": 0, "chunks": 0}
+
+    hours = 0
+    chunks = 0
+    cursor = start
+    while cursor < end:
+        chunk_end = min(cursor + timedelta(days=EASEE_HOURLY_CHUNK_DAYS), end)
+        try:
+            rows = easee.get_hourly_usage(access_token, charger_id, cursor, chunk_end)
+        except easee.EaseeError as exc:
+            # Keep what the earlier chunks got. A four-month fill that dies in
+            # its last week should not throw away the first three months.
+            conn.commit()
+            _log(f"Easee hourly backfill stopped at {cursor.isoformat()}: {exc}")
+            return {"error": str(exc), "hours": hours, "chunks": chunks,
+                    "stopped_at": cursor.isoformat()}
+        hours += _store_hourly_usage(conn, charger_id, rows, stamp)
+        chunks += 1
+        cursor = chunk_end
+
+    conn.commit()
+    _log(f"Easee hourly backfill: {hours} hours across {chunks} chunks "
+         f"({start.date()} to {end.date()})")
+    return {"hours": hours, "chunks": chunks, "charger_id": charger_id,
+            "from": start.isoformat(), "to": end.isoformat()}
+
+
+def hourly_energy_map(conn, charger_id, start, end):
+    """Hourly readings covering [start, end), keyed by the hour's UTC isoformat.
+
+    One dict for a whole reconcile pass rather than a query per session: the
+    history endpoint costs thirty days of sessions at once, and the hours they
+    need overlap heavily.
+    """
+    lo = start.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    hi = end.astimezone(timezone.utc)
+    rows = conn.execute(
+        "SELECT hour_utc, energy_kwh FROM easee_hourly_energy "
+        "WHERE charger_id = ? AND hour_utc >= ? AND hour_utc < ?",
+        (charger_id, lo.isoformat(), hi.isoformat()),
+    ).fetchall()
+    return {row["hour_utc"]: row["energy_kwh"] for row in rows}
+
+
 def cloud_sessions(conn, charger_id, days=30, now_local=None):
     """Stored Easee sessions overlapping the window, oldest first."""
     now_local = now_local or datetime.now(LOCAL_TZ)
@@ -1947,11 +2106,16 @@ def easee_sessions_reconciled(conn, opts, price_area, charger_id, days=30, now_l
         hour=0, minute=0, second=0, microsecond=0)
     price_at = _hour_pricer(conn, opts, price_area, window_start,
                             now_local + timedelta(hours=1))
+    # One lookup for the whole window. Only sessions the polls never saw
+    # consult it, but which those are is not known until the reconcile runs.
+    hourly = hourly_energy_map(conn, charger_id, window_start,
+                               now_local + timedelta(hours=1))
     return reconcile_sessions(sampled, cloud, price_at, LOCAL_TZ,
-                              now_utc=now_local.astimezone(timezone.utc))
+                              now_utc=now_local.astimezone(timezone.utc),
+                              hourly=hourly)
 
 
-def reconcile_sessions(sampled, cloud, price_at_hour, local_tz, now_utc=None):
+def reconcile_sessions(sampled, cloud, price_at_hour, local_tz, now_utc=None, hourly=None):
     """The polled sessions corrected against Easee's own record.
 
     Two sources, each right about something different:
@@ -1979,6 +2143,10 @@ def reconcile_sessions(sampled, cloud, price_at_hour, local_tz, now_utc=None):
     now_utc = now_utc or datetime.now(timezone.utc)
     remaining = list(sampled)
     out = []
+    # Hours already spent on an earlier session, so two plug-ins sharing an
+    # hour cannot both bill it. `cloud` arrives oldest first, so the session
+    # that was running when the hour began is the one that claims it.
+    claimed_hours = set()
 
     for entry in cloud:
         start = entry["_start"]
@@ -1997,7 +2165,8 @@ def reconcile_sessions(sampled, cloud, price_at_hour, local_tz, now_utc=None):
                 out.append({**session, "energy_source": "polled"})
                 remaining.remove(session)
         else:
-            out.append(_session_from_cloud(entry, price_at_hour, local_tz, now_utc))
+            out.append(_session_from_cloud(entry, price_at_hour, local_tz, now_utc,
+                                           hourly=hourly, claimed=claimed_hours))
 
     # Polled sessions with no cloud counterpart. Not an error: the hourly
     # session sync may simply not have run since the charge finished, and
@@ -2069,19 +2238,31 @@ def _recost(session, cost, covered):
     return session
 
 
-def _session_from_cloud(entry, price_at_hour, local_tz, now_utc):
+def _session_from_cloud(entry, price_at_hour, local_tz, now_utc, hourly=None, claimed=None):
     """A session Easee recorded that the polls never saw.
 
     Its span is plug-in to unplug rather than a charging window, so the
-    duration is not comparable with a polled session's and the cost can only be
-    an estimate: the energy is spread evenly across the hours, which is what
-    you would assume knowing nothing, and flagged as an assumption.
+    duration is not comparable with a polled session's.
+
+    The cost depends on what is known about the shape. With Easee's hourly
+    meter readings the shape is known after the fact and the cost is measured,
+    hour by hour, which is the whole reason that source exists. Without them
+    the energy is spread evenly across the span — what you would assume
+    knowing nothing — and flagged as an assumption, because a twelve-hour
+    plug-in that charged for two prices the other ten hours at a rate the car
+    never drew.
     """
     start = entry["_start"]
     end = entry["_end"] or now_utc
     started_local = start.astimezone(local_tz)
     energy = entry["energy_kwh"]
-    cost, covered = _spread_cost(start, end, energy, price_at_hour)
+    metered = _cost_from_hourly(start, end, price_at_hour, hourly,
+                                claimed if claimed is not None else set())
+    if metered is None:
+        cost, covered = _spread_cost(start, end, energy, price_at_hour)
+        metered_kwh = None
+    else:
+        cost, covered, metered_kwh = metered
 
     session = {
         "started_at": start.isoformat(),
@@ -2099,10 +2280,50 @@ def _session_from_cloud(entry, price_at_hour, local_tz, now_utc):
         # Two separate warnings, and they are not the same thing: the cost was
         # assumed rather than measured, and the span is how long the cable was
         # in rather than how long it charged.
-        "cost_is_estimated": True,
+        "cost_is_estimated": metered is None,
         "span_is_plugged_in": True,
+        # What Easee's own meter recorded inside the span, when it could be
+        # asked. Kept beside the session total rather than replacing it: the
+        # total is the authority on how much was delivered, and a gap between
+        # the two is worth seeing rather than hiding.
+        "metered_kwh": metered_kwh,
     }
     return _recost(session, cost, covered)
+
+
+def _cost_from_hourly(start, end, price_at_hour, hourly, claimed):
+    """Cost of a span from Easee's hourly meter, or None if it cannot be.
+
+    Returns `(cost, covered_kwh, metered_kwh)`. An hour with a reading but no
+    price contributes to metered and not to covered, so `_recost` reports the
+    cost as partial rather than as cheap — the same refusal to guess that
+    `_spread_cost` makes.
+
+    None means there is nothing measured to go on: no hourly rows at all in
+    the span, or every one of them already claimed by an earlier session. The
+    caller falls back to spreading, and says so.
+    """
+    if not hourly:
+        return None
+    cursor = start.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    limit = end.astimezone(timezone.utc)
+    cost = 0.0
+    covered = 0.0
+    metered = 0.0
+    while cursor < limit:
+        key = cursor.isoformat()
+        kwh = hourly.get(key)
+        if kwh and key not in claimed:
+            claimed.add(key)
+            metered += kwh
+            price = price_at_hour(cursor)
+            if price is not None:
+                cost += kwh * price
+                covered += kwh
+        cursor += timedelta(hours=1)
+    if metered <= 0:
+        return None
+    return (round(cost, 2) if covered else None, round(covered, 3), round(metered, 3))
 
 
 def _spread_cost(start, end, energy, price_at_hour):
@@ -2712,6 +2933,7 @@ def _background_loop():
                 _persist_saveeye_sample(conn)
                 sync_easee(conn, options)
                 sync_easee_cloud_sessions(conn, options)
+                sync_easee_hourly(conn, options)
                 if SUPERVISOR_TOKEN:
                     publish_sensors(conn, options)
             finally:
@@ -3187,6 +3409,54 @@ def api_easee_diagnose():
     return jsonify({"ok": True, "chargers": chargers, "configured_charger_id": cfg["charger_id"]})
 
 
+@app.route("/api/easee/backfill-hourly", methods=["POST"])
+def api_easee_backfill_hourly():
+    """Fill in Easee's hourly meter readings for a past range.
+
+    A repair, run by hand. The polled sampler can stop — an API change, a
+    credential expiring, a charger off the network — and once it has, the
+    shape of every charge while it was down is gone from this database. Easee
+    keeps hourly readings for about thirteen months, so the shape is
+    recoverable, and a session costed from them stops being an estimate
+    smeared across the hours the cable happened to be in.
+
+    Defaults to the stretch between the last polled sample and now, which is
+    exactly the hole, so the common case needs no arguments.
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    db = get_db()
+    now = datetime.now(timezone.utc)
+
+    def _bound(value, fallback):
+        if not value:
+            return fallback
+        parsed = _parse_easee_stamp(value)
+        return parsed if parsed is not None else fallback
+
+    last_sample = db.execute(
+        "SELECT MAX(ts_utc) AS ts FROM easee_samples"
+    ).fetchone()["ts"]
+    default_start = _parse_easee_stamp(last_sample) if last_sample else None
+    if default_start is None:
+        default_start = now - timedelta(days=EASEE_HOURLY_CHUNK_DAYS)
+
+    start = _bound(data.get("from"), default_start)
+    end = _bound(data.get("to"), now)
+    if start >= end:
+        return jsonify({"ok": False, "error": "'from' must be before 'to'"}), 400
+    # Thirteen months is Easee's stated retention; asking for more is a wasted
+    # round trip rather than an error, but saying so beats a silent empty fill.
+    if (now - start).days > 400:
+        return jsonify({"ok": False, "error": (
+            "Easee keeps hourly readings for about 13 months; "
+            "'from' is older than that"
+        )}), 400
+
+    result = backfill_easee_hourly(db, _read_options(), start, end, now=now)
+    status = 502 if result.get("error") else 200
+    return jsonify({"ok": not result.get("error"), **result}), status
+
+
 @app.route("/api/eloverblik/diagnose")
 def api_eloverblik_diagnose():
     """A live round-trip to Eloverblik: exchanges the configured refresh token
@@ -3220,7 +3490,7 @@ def api_health():
 
 
 TRACKED_TABLES = ("prices", "consumption", "saveeye_samples", "easee_samples",
-                  "easee_cloud_sessions", "ev_trips")
+                  "easee_cloud_sessions", "easee_hourly_energy", "ev_trips")
 
 
 @app.route("/api/stats")
