@@ -69,6 +69,22 @@ REASON_FOR_NO_CURRENT = {
     100: "undefined",
 }
 
+# The observation ids behind the five fields this add-on reads. Easee
+# withdrew GET /api/chargers/{id}/state on 2026-09-01 — it now answers 403
+# with an AWS SigV4 parse error, which is what a route that no longer exists
+# looks like from outside — and the per-observation endpoint is what replaces
+# it. All five are device observations, so nothing this add-on uses is lost;
+# the fields the old endpoint derived cloud-side (isOnline, voltage,
+# connectedToCloud, latestPulse, fatalErrorCode, errors) have no equivalent
+# here and were never read.
+OBSERVATION_IDS = {
+    "chargerOpMode": 109,
+    "reasonForNoCurrent": 96,
+    "totalPower": 120,
+    "sessionEnergy": 121,
+    "lifetimeEnergy": 124,
+}
+
 # Below this, nothing is meaningfully flowing. A charger delivering the legal
 # minimum (6 A at 230 V) is drawing about 1.4 kW, so there is no real charging
 # anywhere near this figure — it only has to clear measurement noise.
@@ -175,28 +191,100 @@ def get_chargers(access_token, timeout=15):
     return body if isinstance(body, list) else []
 
 
+def _fetch_observations(access_token, serial, ids_param, timeout):
+    """One call to the observations endpoint, as {id: {value, timestamp}}."""
+    body = _request(
+        f"/state/{serial}/observations?ids={ids_param}",
+        access_token=access_token,
+        timeout=timeout,
+    )
+    entries = body.get("observations") if isinstance(body, dict) else body
+    out = {}
+    if not isinstance(entries, list):
+        return out
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            obs_id = int(entry.get("id"))
+        except (TypeError, ValueError):
+            continue
+        out[obs_id] = {"value": entry.get("value"), "timestamp": entry.get("timestamp")}
+    return out
+
+
+def get_observations(access_token, serial, ids, timeout=15):
+    """Last reported value for each observation id, as {id: {value, timestamp}}.
+
+    Asked for in one call, then checked. Easee documents the `ids` parameter
+    but not how several are separated, and a separator they do not accept
+    would most likely come back as a subset rather than an error — which would
+    silently null out whichever fields fell off. So: if the single call does
+    not return everything asked for, the rest are fetched one at a time. The
+    fast path costs one request when the comma works, and the slow path is
+    still five requests against a limit of a hundred per five minutes.
+    """
+    wanted = list(dict.fromkeys(int(i) for i in ids))
+    found = _fetch_observations(
+        access_token, serial, ",".join(str(i) for i in wanted), timeout)
+    for obs_id in [i for i in wanted if i not in found]:
+        found.update(_fetch_observations(access_token, serial, str(obs_id), timeout))
+    return found
+
+
 def get_charger_state(access_token, charger_id, timeout=15):
-    """Live state for one charger. Pulls out the handful of fields this
-    add-on cares about; the raw response has many more.
+    """Live state for one charger, assembled from its observations.
 
     `session_energy_kwh` is the *current session's* accumulated energy —
     resets to (near) zero when a new charging session starts, which is what
     makes it possible to attribute cost to a session by diffing successive
     polls rather than needing Saveeye-style interpolation of an
     ever-increasing counter.
+
+    One thing is materially different from the endpoint this replaces, and it
+    is not a detail. `/api/chargers/{id}/state` returned a coherent snapshot:
+    every field was current, or the call failed. Observations are the *last
+    reported* value per id, each with its own timestamp, and a charger that
+    dropped off the network months ago will still answer with whatever it last
+    said. So `observed_at` is returned alongside — the newest timestamp among
+    the readings — and the caller is expected to refuse a reading that is too
+    old rather than store stale values under the current time. Trading a
+    visible gap for invisible wrong data would be the worse bargain.
     """
-    body = _request(f"/api/chargers/{charger_id}/state", access_token=access_token, timeout=timeout)
-    op_mode = body.get("chargerOpMode")
-    reason = body.get("reasonForNoCurrent")
+    obs = get_observations(
+        access_token, charger_id, OBSERVATION_IDS.values(), timeout=timeout)
+
+    def _value(name):
+        entry = obs.get(OBSERVATION_IDS[name])
+        return entry["value"] if entry else None
+
+    def _as_int(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    op_mode = _as_int(_value("chargerOpMode"))
+    total_power = _value("totalPower")
+    try:
+        total_power = None if total_power is None else float(total_power)
+    except (TypeError, ValueError):
+        total_power = None
+
+    stamps = [e["timestamp"] for e in obs.values() if e.get("timestamp")]
     return {
-        # Easee's own opMode name, stored as-is. The derived "what is it
-        # actually doing" reading is computed at read time by effective_status,
-        # so improving that judgement never needs a re-sync of stored history.
+        # Easee's own opMode, mapped by the same table as before: the
+        # observation carries the integer the old endpoint also returned.
         "status": STATUS.get(op_mode, f"UNKNOWN({op_mode})"),
-        "total_power_w": None if body.get("totalPower") is None else body["totalPower"] * 1000,
-        "session_energy_kwh": body.get("sessionEnergy"),
-        "lifetime_energy_kwh": body.get("lifetimeEnergy"),
-        "reason_for_no_current": reason if isinstance(reason, int) else None,
+        # Still kW on the wire, so the conversion stays.
+        "total_power_w": None if total_power is None else total_power * 1000,
+        "session_energy_kwh": _value("sessionEnergy"),
+        "lifetime_energy_kwh": _value("lifetimeEnergy"),
+        "reason_for_no_current": _as_int(_value("reasonForNoCurrent")),
+        # Newest of the per-observation stamps, or None if Easee sent none.
+        # None means the age cannot be judged, which the caller must treat as
+        # a reason for suspicion rather than a pass.
+        "observed_at": max(stamps) if stamps else None,
     }
 
 
@@ -253,4 +341,62 @@ def get_sessions(access_token, charger_id, from_dt, to_dt, timeout=30):
             "disconnected_at": entry.get("carDisconnected") or None,
             "energy_kwh": energy,
         })
+    return out
+
+
+def get_hourly_usage(access_token, charger_id, from_dt, to_dt, timeout=30):
+    """Energy the charger metered, hour by hour, between two instants.
+
+    The third source, and the only one that can answer "when did the current
+    actually flow" after the fact. `get_sessions` gives a session's total but
+    not its shape, so a twelve-hour plug-in that charged for two reads as a
+    twelve-hour trickle; the polled samples have the shape but are gone the
+    moment the sampler stops. This endpoint has both, from Easee's own meter,
+    and it can be asked about the past — which is what makes a gap in the
+    polled history recoverable rather than merely regrettable.
+
+    Path and parameter style from pyeasee's
+    `get_hourly_consumption_between_dates`. Easee documents `from`/`to` as
+    ISO8601 path parameters and the response as a bare array of
+    `{from, to, totalEnergy}`, where totalEnergy is kWh. pyeasee's docstring
+    says the range "seems to be" capped at a month, which is an observation
+    rather than a documented limit — callers should chunk and not rely on a
+    long range being honoured.
+
+    Returns `[{"from": str, "to": str, "energy_kwh": float}]`, oldest first,
+    skipping any entry without a start or a readable number. An hour Easee has
+    no figure for is absent rather than zero: nothing was measured, which is
+    not the same as nothing was delivered.
+    """
+    def _stamp(value):
+        if value.tzinfo is not None:
+            value = value.astimezone(datetime_timezone.utc).replace(tzinfo=None)
+        return value.strftime("%Y-%m-%dT%H:%M:%S")
+
+    body = _request(
+        f"/api/chargers/{charger_id}/usage/hourly/{_stamp(from_dt)}/{_stamp(to_dt)}",
+        access_token=access_token,
+        timeout=timeout,
+    )
+    if not isinstance(body, list):
+        return []
+
+    out = []
+    for entry in body:
+        if not isinstance(entry, dict):
+            continue
+        started = entry.get("from")
+        energy = entry.get("totalEnergy")
+        if not started or energy is None:
+            continue
+        try:
+            energy = float(energy)
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "from": started,
+            "to": entry.get("to") or None,
+            "energy_kwh": energy,
+        })
+    out.sort(key=lambda row: row["from"])
     return out

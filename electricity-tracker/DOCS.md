@@ -104,6 +104,45 @@ meter's tally uses. Marked `"source": "saveeye_estimate"` everywhere it
 appears (API, dashboard chart), and always superseded by Eloverblik's
 measured figure once that hour arrives.
 
+### Three sources, and why there are three
+
+Easee is read three ways, and they answer different questions.
+
+**The five-minute poll** gives a charge its shape as it happens — what the
+charger is doing right now, and how energy accumulated minute by minute. It is
+the only live one, and it is the one that breaks: it depends on whichever
+endpoint Easee currently serves charger state from, and they withdrew the
+previous one on 1 September 2026. Since 1.24.0 it reads per-field
+observations instead. Those report each field's *last* known value rather than
+a snapshot, so a reading that is more than three polling ticks old is
+discarded rather than stored — an offline charger produces a visible gap, not
+a phantom charging session.
+
+**The session record** is Easee's own history and the authority on how much
+energy a charge delivered. What it does not give is shape: `carConnected` and
+`carDisconnected` are plug-in and unplug, so a car left on an overnight
+schedule reports a twelve-hour session that charged for two.
+
+**The hourly meter readings** are the repair. Easee keeps them for about
+thirteen months, so they can be asked for after the fact, and they carry the
+shape the session record lacks. A charge costed from them is priced at the
+rates of the hours the current actually flowed.
+
+Costing prefers them in that order: the polls where they exist, the hourly
+readings where they do not, and only failing both does it spread a session's
+energy evenly across the span and mark the cost an estimate.
+
+**Settings → Backfill hourly energy from Easee** fetches the readings for a
+past range, a month per request. With no range given it covers the stretch
+between the last polled sample and now. It is safe to run more than once: an
+hour is stored under its own key, so a re-fetch corrects it rather than adding
+a second copy.
+
+If the charger card says it has had no readings for some time, the poll has
+stopped. The add-on log carries the reason on a line beginning
+`Easee sync failed`. Completed charges keep arriving regardless — only their
+costing degrades, and the backfill restores it.
+
 ## Setting up Easee (optional, EV charging monitoring)
 
 Read-only. This add-on authenticates with your Easee account credentials
