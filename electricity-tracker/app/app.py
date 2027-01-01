@@ -2237,6 +2237,40 @@ def _overlaps(session, start, end):
     return session_start >= start - slack and session_end <= end + slack
 
 
+def _daily_with_tail(session, missing, tail_cost):
+    """The session's day split, with energy the polls missed added to the day
+    its cost was charged to.
+
+    `_reconcile_one` prices the missing energy at the hour the polled session
+    ended in, on the reasoning that that is the only hour it can have happened
+    in. The day split has to follow the same reasoning or the two contradict
+    each other about one charge: left alone, `_session_days` would scale the
+    metered shape up to the new total and spread the missing energy back over
+    every day that was polled. Where the polls only caught the first evening
+    of an overnight charge, that puts all of it on the first day — which is
+    the exact fault this split exists to fix, returning by another door.
+    """
+    days = session.get("daily")
+    if not days:
+        return None
+    end_day = (datetime.fromisoformat(session["ended_at"])
+               .astimezone(LOCAL_TZ).date().isoformat())
+    out = [dict(d) for d in days]
+    for day in out:
+        if day["day"] == end_day:
+            break
+    else:
+        day = {"day": end_day, "kwh": 0.0, "cost": 0.0}
+        out.append(day)
+        out.sort(key=lambda d: d["day"])
+    day["kwh"] = round(day["kwh"] + missing, 3)
+    if tail_cost is None or day["cost"] is None:
+        day["cost"] = None
+    else:
+        day["cost"] = round(day["cost"] + tail_cost, 2)
+    return out
+
+
 def _reconcile_one(session, entry, price_at_hour):
     """One polled session, given Easee's energy total for it."""
     cloud_energy = entry["energy_kwh"]
@@ -2255,8 +2289,13 @@ def _reconcile_one(session, entry, price_at_hour):
     # it was priced at the hour the polled session ended in — the only hour it
     # can have happened in.
     price = price_at_hour(datetime.fromisoformat(session["ended_at"]))
+    # Energy inferred rather than metered, so the split stops claiming to be
+    # measured — whatever it is worth, it is no longer a reading.
+    merged["daily_is_estimated"] = True
     if price is None or session["cost_dkk"] is None:
+        merged["daily"] = _daily_with_tail(session, missing, None)
         return _recost(merged, session["cost_dkk"], session["cost_covers_kwh"])
+    merged["daily"] = _daily_with_tail(session, missing, missing * price)
     return _recost(
         merged,
         round(session["cost_dkk"] + missing * price, 2),
@@ -2668,13 +2707,20 @@ def easee_daily_charging(sessions, today=None):
         return []
     by_day = {}
     for session in sessions:
+        # A cost that covers only part of the session's energy cannot be
+        # apportioned across days: _session_days scales it by
+        # energy / metered, which would stretch money that was priced for
+        # 10 kWh over all 20 and report twice what was actually priced. The
+        # monthly roll-up has always refused this; the chart has to as well,
+        # or the two disagree about the same charge.
+        partial = session["cost_dkk"] is None or session["cost_is_partial"]
         for part in _session_days(session):
             entry = by_day.setdefault(
                 part["day"], {"day": part["day"], "kwh": 0.0, "cost": 0.0,
                               "cost_known": True, "sessions": 0}
             )
             entry["kwh"] += part["kwh"]
-            if part["cost"] is None:
+            if partial or part["cost"] is None:
                 entry["cost_known"] = False
             else:
                 entry["cost"] += part["cost"]

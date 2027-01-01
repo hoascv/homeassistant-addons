@@ -151,6 +151,12 @@ which was to call the whole charge the first day's and leave the second
 reading zero. Backfilling the hourly readings turns the guess into a
 measurement for past charges too.
 
+If the add-on was running but only caught part of a charge, the energy it
+did not see is placed on the day the polling stopped, which is the day its
+cost is charged to. That keeps the money and the energy on the same day, but
+it does mean an interrupted overnight charge can still show its second day
+light. Such a charge is marked as estimated rather than measured.
+
 The **session count** is not divided. One charge is one charge, whatever the
 clock did while it ran, so it is counted on the day it was plugged in.
 

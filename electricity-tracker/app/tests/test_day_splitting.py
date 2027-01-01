@@ -271,3 +271,124 @@ def test_monthly_partial_cost_still_poisons_both_months():
         [_session("2026-12-31", 10.0, 10.0, daily, partial=True)],
         today=date(2027, 1, 1))
     assert all(m["cost_dkk"] is None for m in out["months"])
+
+
+# --- review findings on PR #4 ----------------------------------------------
+#
+# Both sat in the same place: what happens when `daily` and `energy_kwh`
+# disagree because something upstream changed one and not the other.
+
+def test_daily_chart_refuses_a_partial_cost_the_way_monthly_does():
+    # 20 kWh delivered, only 10 kWh of it ever priced. _session_days scales
+    # cost by energy/metered, so reporting it would claim 20.00 kr of priced
+    # energy where 10.00 kr was priced.
+    session = _session("2026-12-30", 20.0, 10.0,
+                       [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+                        {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}],
+                       partial=True, covers=10.0)
+    rows = et.easee_daily_charging([session], today=date(2026, 12, 31))
+    assert all(r["cost_known"] is False for r in rows if r["kwh"])
+    assert all(r["cost"] == 0 for r in rows)
+
+
+def test_daily_and_monthly_agree_about_a_partial_cost():
+    session = _session("2026-12-30", 20.0, 10.0,
+                       [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+                        {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}],
+                       partial=True, covers=10.0)
+    rows = et.easee_daily_charging([session], today=date(2026, 12, 31))
+    months = et.easee_monthly_charging([session], today=date(2026, 12, 31))
+    assert all(r["cost_known"] is False for r in rows if r["kwh"])
+    assert months["months"][0]["cost_dkk"] is None
+
+
+def test_daily_chart_still_reports_a_fully_priced_split():
+    # The guard above must not swallow the ordinary case.
+    session = _session("2026-12-30", 10.0, 10.0,
+                       [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+                        {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}])
+    rows = {r["day"]: r for r in
+            et.easee_daily_charging([session], today=date(2026, 12, 31))}
+    assert rows["2026-12-31"]["cost_known"] is True
+    assert rows["2026-12-31"]["cost"] == pytest.approx(6.0)
+
+
+def _polled(ended_at, daily, energy, cost):
+    return {"day": daily[0]["day"], "energy_kwh": energy, "cost_dkk": cost,
+            "cost_covers_kwh": energy, "cost_is_partial": False,
+            "ended_at": ended_at, "daily": daily, "daily_is_estimated": False}
+
+
+def test_tail_energy_is_filed_on_the_day_its_cost_was_charged_to():
+    # _reconcile_one prices the missing energy at the hour the polls stopped
+    # in. The split has to follow, or cost and energy land on different days.
+    session = _polled("2026-12-31T08:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+                       {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}],
+                      10.0, 10.0)
+    out = et._daily_with_tail(session, 5.0, 5.0)
+    assert out == [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+                   {"day": "2026-12-31", "kwh": 11.0, "cost": 11.0}]
+
+
+def test_tail_opens_a_new_day_when_the_polls_never_reached_it():
+    session = _polled("2026-12-31T08:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0}],
+                      4.0, 4.0)
+    out = et._daily_with_tail(session, 6.0, 6.0)
+    assert [d["day"] for d in out] == ["2026-12-30", "2026-12-31"]
+    assert out[1]["kwh"] == 6.0
+
+
+def test_tail_without_a_price_leaves_its_day_unpriced():
+    session = _polled("2026-12-30T12:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0}],
+                      4.0, 4.0)
+    assert et._daily_with_tail(session, 6.0, None)[0]["cost"] is None
+
+
+def test_tail_is_nothing_to_add_to_when_no_split_was_recorded():
+    session = _polled("2026-12-30T12:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0}], 4.0, 4.0)
+    session["daily"] = None
+    assert et._daily_with_tail(session, 6.0, 6.0) is None
+
+
+def test_reconcile_stops_calling_a_topped_up_split_measured():
+    # 9.7x extrapolation from a 20-minute sample is not a reading, and the
+    # flag said it was.
+    session = _polled("2026-12-30T22:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 3.82, "cost": 5.12}],
+                      3.82, 5.12)
+    merged = et._reconcile_one(session, {"energy_kwh": 36.93}, lambda _h: 1.34)
+    assert merged["daily_is_estimated"] is True
+
+
+def test_reconcile_leaves_the_flag_alone_when_easee_agrees():
+    session = _polled("2026-12-30T22:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 10.0, "cost": 10.0}],
+                      10.0, 10.0)
+    merged = et._reconcile_one(session, {"energy_kwh": 10.0}, lambda _h: 1.0)
+    assert merged["daily_is_estimated"] is False
+
+
+def test_reconcile_keeps_the_split_adding_up_to_the_merged_total():
+    session = _polled("2026-12-31T08:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+                       {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}],
+                      10.0, 10.0)
+    merged = et._reconcile_one(session, {"energy_kwh": 25.0}, lambda _h: 1.0)
+    parts = et._session_days(merged)
+    assert sum(p["kwh"] for p in parts) == pytest.approx(25.0)
+
+
+def test_reconcile_does_not_inflate_the_days_the_polls_did_cover():
+    # Scaling used to stretch every metered day; the tail belongs to one day.
+    session = _polled("2026-12-31T08:00:00+00:00",
+                      [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+                       {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}],
+                      10.0, 10.0)
+    merged = et._reconcile_one(session, {"energy_kwh": 25.0}, lambda _h: 1.0)
+    by_day = {p["day"]: p["kwh"] for p in et._session_days(merged)}
+    assert by_day["2026-12-30"] == pytest.approx(4.0)
+    assert by_day["2026-12-31"] == pytest.approx(21.0)
