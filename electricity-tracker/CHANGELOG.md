@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.25.0
+
+- **A charge that runs past midnight is now drawn on both days.** A session
+  was filed whole under the day the cable went in, and both the history chart
+  and the monthly roll-up bucketed on that single date. An overnight plug-in —
+  22:40 on the 30th, out at 11:33 on the 31st — put all 36.93 kWh on the 30th
+  and left the 31st reading zero. The charge was in the history the whole
+  time and the totals were right; the chart simply drew it on the wrong day,
+  which is the kind of wrong that is harder to notice than a missing row.
+
+  Each costing path now records which local day its energy fell on, and the
+  two aggregations add up those shares instead of the session total. Where
+  the hourly readings exist the split is measured. Where they do not it
+  follows the same even spread the cost does — a poor guess at when the
+  energy flowed, but a far better one than calling all of it the start day's.
+
+  The split is scaled to the session's own total before use, so day figures
+  always add up to the session figure even for a polled charge whose energy
+  was later topped up from Easee's record. A chart and a history that
+  disagreed would be a worse fault than the one this fixes.
+
+  A charge is still **counted** once, on the day it was plugged in. Splitting
+  the energy is honest; splitting the session count would turn one charge
+  into two because of where the clock happened to fall.
+
+  This needed 1.23.0's hourly readings to be worth doing properly, and a
+  backfill makes the split measured rather than estimated for past charges.
+
 ## 1.24.0
 
 - **The charger is polled again.** 1.23.0 explained why the five-minute feed

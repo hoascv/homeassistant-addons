@@ -1,0 +1,273 @@
+"""Splitting a charge across the days it actually ran over.
+
+A session used to be filed whole under the day the cable went in, and the
+daily chart and the monthly roll-up both bucketed on that one date. An
+overnight plug-in — 22:40 on the 30th to 11:33 on the 31st, which is a
+perfectly ordinary way to charge a car — put all of its energy on the 30th
+and left the 31st reading zero. The charge was in the history the whole
+time; the chart simply drew it on the wrong day.
+
+These cover the split itself, the two aggregations that consume it, and the
+invariant that keeps them honest: the day totals add up to the session total
+no matter which costing path produced them.
+"""
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+import app as et
+
+UTC = timezone.utc
+
+
+def _utc(text):
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+def _flat(_hour):
+    return 1.0
+
+
+def _session(day, energy, cost, daily=None, partial=False, covers=None):
+    return {
+        "day": day,
+        "energy_kwh": energy,
+        "cost_dkk": cost,
+        "cost_is_partial": partial,
+        "cost_covers_kwh": energy if covers is None else covers,
+        "daily": daily,
+    }
+
+
+# --- the bucket itself ------------------------------------------------------
+
+def test_bucket_day_files_an_hour_under_the_local_date():
+    per_day = {}
+    # 23:30 UTC on the 30th is already 00:30 on the 31st in Copenhagen.
+    et._bucket_day(per_day, _utc("2026-12-30T23:30:00"), 2.0, 3.0)
+    assert list(per_day) == ["2026-12-31"]
+
+
+def test_bucket_day_ignores_a_zero_reading():
+    per_day = {}
+    et._bucket_day(per_day, _utc("2026-12-30T10:00:00"), 0.0, 0.0)
+    assert per_day == {}
+
+
+def test_bucket_day_without_a_price_marks_the_day_unpriced():
+    per_day = {}
+    et._bucket_day(per_day, _utc("2026-12-30T10:00:00"), 2.0, None)
+    assert et._rounded_days(per_day) == [
+        {"day": "2026-12-30", "kwh": 2.0, "cost": None}
+    ]
+
+
+def test_bucket_day_is_a_no_op_when_nobody_asked_for_a_split():
+    # The producers pass per_day=None on paths that do not want one; that must
+    # not become a crash.
+    et._bucket_day(None, _utc("2026-12-30T10:00:00"), 2.0, 3.0)
+
+
+def test_rounded_days_returns_none_when_nothing_was_bucketed():
+    assert et._rounded_days({}) is None
+
+
+def test_rounded_days_is_ordered_oldest_first():
+    per_day = {}
+    et._bucket_day(per_day, _utc("2026-12-31T08:00:00"), 1.0, 1.0)
+    et._bucket_day(per_day, _utc("2026-12-29T08:00:00"), 1.0, 1.0)
+    assert [d["day"] for d in et._rounded_days(per_day)] == [
+        "2026-12-29", "2026-12-31"]
+
+
+# --- the even spread --------------------------------------------------------
+
+def test_spread_splits_an_overnight_charge_at_local_midnight():
+    per_day = {}
+    et._spread_cost(_utc("2026-12-30T21:40:00"), _utc("2026-12-31T10:33:00"),
+                    36.93, _flat, per_day=per_day)
+    days = {d["day"]: d["kwh"] for d in et._rounded_days(per_day)}
+    assert set(days) == {"2026-12-30", "2026-12-31"}
+    # 22:40 to midnight is 1h20m of a 12h53m plug-in.
+    assert days["2026-12-30"] == pytest.approx(3.82, abs=0.05)
+    assert days["2026-12-31"] == pytest.approx(33.11, abs=0.05)
+
+
+def test_spread_split_sums_to_the_session_energy():
+    per_day = {}
+    et._spread_cost(_utc("2026-12-30T21:40:00"), _utc("2026-12-31T10:33:00"),
+                    36.93, _flat, per_day=per_day)
+    assert sum(d["kwh"] for d in et._rounded_days(per_day)) == pytest.approx(36.93, abs=0.01)
+
+
+def test_spread_keeps_a_same_day_charge_on_its_one_day():
+    per_day = {}
+    et._spread_cost(_utc("2026-12-20T07:35:00"), _utc("2026-12-20T10:29:00"),
+                    29.81, _flat, per_day=per_day)
+    assert [d["day"] for d in et._rounded_days(per_day)] == ["2026-12-20"]
+
+
+def test_spread_still_returns_its_cost_when_no_split_was_asked_for():
+    cost, covered = et._spread_cost(_utc("2026-12-20T07:00:00"),
+                                    _utc("2026-12-20T09:00:00"), 10.0, _flat)
+    assert cost == pytest.approx(10.0)
+    assert covered == pytest.approx(10.0)
+
+
+# --- the metered hours ------------------------------------------------------
+
+def test_hourly_split_files_each_reading_under_its_own_day():
+    # The map is keyed by the hour's ISO stamp, the way hourly_energy_map
+    # builds it — not by a datetime.
+    hourly = {
+        _utc("2026-12-30T22:00:00").isoformat(): 3.0,
+        _utc("2026-12-30T23:00:00").isoformat(): 4.0,   # 00:00 local on the 31st
+        _utc("2026-12-31T00:00:00").isoformat(): 5.0,
+    }
+    per_day = {}
+    et._cost_from_hourly(_utc("2026-12-30T21:40:00"), _utc("2026-12-31T10:33:00"),
+                         _flat, hourly, set(), per_day=per_day)
+    days = {d["day"]: d["kwh"] for d in et._rounded_days(per_day)}
+    assert days == {"2026-12-30": 3.0, "2026-12-31": 9.0}
+
+
+def test_hourly_split_skips_an_hour_another_session_already_claimed():
+    stamp = _utc("2026-12-30T22:00:00").isoformat()
+    per_day = {}
+    et._cost_from_hourly(_utc("2026-12-30T21:40:00"), _utc("2026-12-31T02:00:00"),
+                         _flat, {stamp: 3.0}, {stamp}, per_day=per_day)
+    assert et._rounded_days(per_day) is None
+
+
+# --- reading a split back ---------------------------------------------------
+
+def test_session_days_falls_back_to_the_start_day():
+    parts = et._session_days(_session("2026-12-30", 36.93, 49.49))
+    assert parts == [{"day": "2026-12-30", "kwh": 36.93, "cost": 49.49}]
+
+
+def test_session_days_passes_an_exact_split_through_untouched():
+    daily = [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+             {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}]
+    assert et._session_days(_session("2026-12-30", 10.0, 10.0, daily)) is daily
+
+
+def test_session_days_scales_a_split_that_misses_energy_added_later():
+    # A polled session topped up from Easee's own total: we metered 10 kWh of
+    # a charge Easee says was 20. The shape is still the best one we have, so
+    # it is stretched over the real total rather than thrown away.
+    daily = [{"day": "2026-12-30", "kwh": 4.0, "cost": 4.0},
+             {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}]
+    parts = et._session_days(_session("2026-12-30", 20.0, 20.0, daily))
+    assert [p["kwh"] for p in parts] == [8.0, 12.0]
+    assert [p["cost"] for p in parts] == [8.0, 12.0]
+
+
+def test_session_days_scaling_keeps_an_unpriced_day_unpriced():
+    daily = [{"day": "2026-12-30", "kwh": 4.0, "cost": None},
+             {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}]
+    parts = et._session_days(_session("2026-12-30", 20.0, 20.0, daily))
+    assert parts[0]["cost"] is None
+    assert parts[1]["cost"] == 12.0
+
+
+def test_session_days_falls_back_when_the_split_is_all_zero():
+    daily = [{"day": "2026-12-30", "kwh": 0.0, "cost": 0.0}]
+    parts = et._session_days(_session("2026-12-30", 5.0, 5.0, daily))
+    assert parts == [{"day": "2026-12-30", "kwh": 5.0, "cost": 5.0}]
+
+
+def test_session_days_always_sums_to_the_session_energy():
+    daily = [{"day": "2026-12-30", "kwh": 1.0, "cost": 1.0},
+             {"day": "2026-12-31", "kwh": 2.0, "cost": 2.0}]
+    for energy in (3.0, 7.5, 0.4):
+        parts = et._session_days(_session("2026-12-30", energy, 1.0, daily))
+        assert sum(p["kwh"] for p in parts) == pytest.approx(energy)
+
+
+# --- the daily chart --------------------------------------------------------
+
+def test_daily_chart_puts_the_overnight_energy_on_the_second_day():
+    daily = [{"day": "2026-12-30", "kwh": 3.82, "cost": 5.12},
+             {"day": "2026-12-31", "kwh": 33.11, "cost": 44.36}]
+    rows = et.easee_daily_charging([_session("2026-12-30", 36.93, 49.48, daily)],
+                                   today=date(2026, 12, 31))
+    by_day = {r["day"]: r for r in rows}
+    assert by_day["2026-12-31"]["kwh"] == pytest.approx(33.11)
+    assert by_day["2026-12-31"]["cost"] == pytest.approx(44.36)
+
+
+def test_daily_chart_counts_the_charge_once_on_the_day_it_was_plugged_in():
+    daily = [{"day": "2026-12-30", "kwh": 3.82, "cost": 5.12},
+             {"day": "2026-12-31", "kwh": 33.11, "cost": 44.36}]
+    rows = et.easee_daily_charging([_session("2026-12-30", 36.93, 49.48, daily)],
+                                   today=date(2026, 12, 31))
+    by_day = {r["day"]: r for r in rows}
+    assert by_day["2026-12-30"]["sessions"] == 1
+    assert by_day["2026-12-31"]["sessions"] == 0
+    assert sum(r["sessions"] for r in rows) == 1
+
+
+def test_daily_chart_is_unchanged_for_a_session_with_no_split():
+    rows = et.easee_daily_charging([_session("2026-12-20", 29.81, 29.81)],
+                                   today=date(2026, 12, 20))
+    assert rows == [{"day": "2026-12-20", "kwh": 29.81, "cost": 29.81,
+                     "cost_known": True, "sessions": 1}]
+
+
+def test_daily_chart_marks_a_day_unknown_when_its_share_was_unpriced():
+    daily = [{"day": "2026-12-30", "kwh": 4.0, "cost": None},
+             {"day": "2026-12-31", "kwh": 6.0, "cost": 6.0}]
+    rows = et.easee_daily_charging([_session("2026-12-30", 10.0, 6.0, daily)],
+                                   today=date(2026, 12, 31))
+    by_day = {r["day"]: r for r in rows}
+    assert by_day["2026-12-30"]["cost_known"] is False
+    assert by_day["2026-12-31"]["cost_known"] is True
+
+
+def test_daily_chart_energy_total_is_preserved_across_the_split():
+    daily = [{"day": "2026-12-30", "kwh": 3.82, "cost": 5.12},
+             {"day": "2026-12-31", "kwh": 33.11, "cost": 44.36}]
+    rows = et.easee_daily_charging([_session("2026-12-30", 36.93, 49.48, daily)],
+                                   today=date(2026, 12, 31))
+    assert sum(r["kwh"] for r in rows) == pytest.approx(36.93, abs=0.01)
+
+
+# --- the monthly roll-up ----------------------------------------------------
+
+def test_monthly_splits_a_charge_across_a_year_boundary():
+    daily = [{"day": "2026-12-31", "kwh": 4.0, "cost": 4.0},
+             {"day": "2027-01-01", "kwh": 6.0, "cost": 6.0}]
+    out = et.easee_monthly_charging([_session("2026-12-31", 10.0, 10.0, daily)],
+                                    today=date(2027, 1, 1))
+    by_month = {m["month"]: m for m in out["months"]}
+    assert set(by_month) == {"2026-12", "2027-01"}
+    assert by_month["2026-12"]["energy_kwh"] == pytest.approx(4.0)
+    assert by_month["2027-01"]["energy_kwh"] == pytest.approx(6.0)
+
+
+def test_monthly_counts_a_split_charge_once_in_its_starting_month():
+    daily = [{"day": "2026-12-31", "kwh": 4.0, "cost": 4.0},
+             {"day": "2027-01-01", "kwh": 6.0, "cost": 6.0}]
+    out = et.easee_monthly_charging([_session("2026-12-31", 10.0, 10.0, daily)],
+                                    today=date(2027, 1, 1))
+    by_month = {m["month"]: m for m in out["months"]}
+    assert by_month["2026-12"]["sessions"] == 1
+    assert by_month["2027-01"]["sessions"] == 0
+
+
+def test_monthly_is_unchanged_for_a_session_with_no_split():
+    out = et.easee_monthly_charging([_session("2026-12-20", 29.81, 29.81)],
+                                    today=date(2026, 12, 20))
+    assert [m["month"] for m in out["months"]] == ["2026-12"]
+    assert out["months"][0]["energy_kwh"] == pytest.approx(29.81)
+    assert out["months"][0]["sessions"] == 1
+
+
+def test_monthly_partial_cost_still_poisons_both_months():
+    daily = [{"day": "2026-12-31", "kwh": 4.0, "cost": 4.0},
+             {"day": "2027-01-01", "kwh": 6.0, "cost": 6.0}]
+    out = et.easee_monthly_charging(
+        [_session("2026-12-31", 10.0, 10.0, daily, partial=True)],
+        today=date(2027, 1, 1))
+    assert all(m["cost_dkk"] is None for m in out["months"])

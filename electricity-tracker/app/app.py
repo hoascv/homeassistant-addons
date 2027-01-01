@@ -22,7 +22,7 @@ import eloverblik
 import saveeye
 import easee
 
-APP_VERSION = "1.24.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.25.0"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("ELECTRICITY_DB_PATH", "/data/electricity.db")
 OPTIONS_PATH = os.environ.get("ELECTRICITY_OPTIONS_PATH", "/data/options.json")
@@ -1745,9 +1745,12 @@ def _price_session(conn, opts, price_area, session_rows, start_observed):
     covered_kwh = 0.0
     cost_known = True
 
+    per_day = {}
     baseline_kwh = session_rows[0]["session_energy_kwh"]
     if start_observed and baseline_kwh:
         price = _price_at(session_rows[0]["ts_utc"])
+        _bucket_day(per_day, datetime.fromisoformat(session_rows[0]["ts_utc"]),
+                    baseline_kwh, baseline_kwh * price if price is not None else None)
         if price is None:
             cost_known = False
         else:
@@ -1761,6 +1764,8 @@ def _price_session(conn, opts, price_area, session_rows, start_observed):
         if delta <= 0:
             continue
         price = _price_at(cur["ts_utc"])
+        _bucket_day(per_day, datetime.fromisoformat(cur["ts_utc"]), delta,
+                    delta * price if price is not None else None)
         if price is None:
             cost_known = False
             continue
@@ -1780,6 +1785,11 @@ def _price_session(conn, opts, price_area, session_rows, start_observed):
         "session_cost_dkk": cost_dkk,
         "cost_covers_kwh": round(covered_kwh, 3),
         "cost_is_partial": bool(session_energy and covered_kwh + 0.01 < session_energy),
+        # Measured, not assumed: each figure is a real poll-to-poll delta,
+        # filed under the day it was measured in. A charge that runs past
+        # midnight is split where it actually crossed.
+        "daily": _rounded_days(per_day),
+        "daily_is_estimated": False,
     }
 
 
@@ -2083,6 +2093,8 @@ def easee_sessions(conn, opts, price_area, charger_id, days=30, now_local=None):
                 "cost_covers_kwh": covered,
                 "cost_is_partial": priced["cost_is_partial"],
                 "ongoing": session_rows[-1] is rows[-1],
+                "daily": priced["daily"],
+                "daily_is_estimated": priced["daily_is_estimated"],
             }
         )
     out.reverse()
@@ -2287,10 +2299,14 @@ def _session_from_cloud(entry, price_at_hour, local_tz, now_utc, hourly=None, cl
     end = entry["_end"] or now_utc
     started_local = start.astimezone(local_tz)
     energy = entry["energy_kwh"]
+    per_day = {}
     metered = _cost_from_hourly(start, end, price_at_hour, hourly,
-                                claimed if claimed is not None else set())
+                                claimed if claimed is not None else set(),
+                                per_day=per_day)
     if metered is None:
-        cost, covered = _spread_cost(start, end, energy, price_at_hour)
+        per_day = {}
+        cost, covered = _spread_cost(start, end, energy, price_at_hour,
+                                     per_day=per_day)
         metered_kwh = None
     else:
         cost, covered, metered_kwh = metered
@@ -2318,11 +2334,18 @@ def _session_from_cloud(entry, price_at_hour, local_tz, now_utc, hourly=None, cl
         # total is the authority on how much was delivered, and a gap between
         # the two is worth seeing rather than hiding.
         "metered_kwh": metered_kwh,
+        # Where the energy actually fell, day by day. A charge is one row in
+        # the history — it is one charge — but the chart underneath is a chart
+        # of days, and an overnight plug-in belongs to both of them.
+        "daily": _rounded_days(per_day),
+        # True where that split is measured rather than assumed, which is the
+        # same question as whether the cost is.
+        "daily_is_estimated": metered is None,
     }
     return _recost(session, cost, covered)
 
 
-def _cost_from_hourly(start, end, price_at_hour, hourly, claimed):
+def _cost_from_hourly(start, end, price_at_hour, hourly, claimed, per_day=None):
     """Cost of a span from Easee's hourly meter, or None if it cannot be.
 
     Returns `(cost, covered_kwh, metered_kwh)`. An hour with a reading but no
@@ -2348,6 +2371,7 @@ def _cost_from_hourly(start, end, price_at_hour, hourly, claimed):
             claimed.add(key)
             metered += kwh
             price = price_at_hour(cursor)
+            _bucket_day(per_day, cursor, kwh, kwh * price if price is not None else None)
             if price is not None:
                 cost += kwh * price
                 covered += kwh
@@ -2357,12 +2381,19 @@ def _cost_from_hourly(start, end, price_at_hour, hourly, claimed):
     return (round(cost, 2) if covered else None, round(covered, 3), round(metered, 3))
 
 
-def _spread_cost(start, end, energy, price_at_hour):
+def _spread_cost(start, end, energy, price_at_hour, per_day=None):
     """Cost of `energy` spread evenly over [start, end) at each hour's price.
 
     Returns (cost, covered_kwh), and refuses to guess: an hour with no price
     contributes no cost and no coverage, so a span that is only half priced
     reports as partial rather than as cheap.
+
+    `per_day`, if given, is filled with the local calendar day each hour's
+    share fell on. Even spread is a poor guess at *when* the energy flowed,
+    but it is a far better one than the alternative, which is to call the
+    whole charge the start day's — an overnight plug-in delivering most of
+    its energy after midnight would otherwise leave the next day reading
+    zero.
     """
     total_seconds = (end - start).total_seconds()
     if total_seconds <= 0 or not energy:
@@ -2378,6 +2409,7 @@ def _spread_cost(start, end, energy, price_at_hour):
             break
         share = energy * ((hour_end - cursor).total_seconds() / total_seconds)
         price = price_at_hour(cursor)
+        _bucket_day(per_day, cursor, share, share * price if price is not None else None)
         if price is not None:
             cost += share * price
             covered += share
@@ -2386,6 +2418,35 @@ def _spread_cost(start, end, energy, price_at_hour):
     if covered <= 0:
         return None, 0.0
     return round(cost, 2), round(covered, 3)
+
+
+def _bucket_day(per_day, when_utc, kwh, cost):
+    """Add an hour's energy and cost to the local calendar day it fell on.
+
+    Local, not UTC: a chart of days is read against the clock on the wall,
+    and in winter an hour from 23:00 UTC already belongs to tomorrow here.
+    """
+    if per_day is None or not kwh:
+        return
+    key = when_utc.astimezone(LOCAL_TZ).date().isoformat()
+    entry = per_day.setdefault(key, {"day": key, "kwh": 0.0, "cost": 0.0,
+                                     "cost_known": True})
+    entry["kwh"] += kwh
+    if cost is None:
+        entry["cost_known"] = False
+    else:
+        entry["cost"] += cost
+
+
+def _rounded_days(per_day):
+    """The day buckets as a list, oldest first, or None if there are none."""
+    if not per_day:
+        return None
+    return [
+        {"day": d["day"], "kwh": round(d["kwh"], 3),
+         "cost": round(d["cost"], 2) if d["cost_known"] else None}
+        for d in sorted(per_day.values(), key=lambda d: d["day"])
+    ]
 
 
 def trips_with_charging(trips, sessions):
@@ -2500,19 +2561,33 @@ def easee_monthly_charging(sessions, today=None):
     current = today.strftime("%Y-%m")
 
     by_month = {}
-    for session in sessions:
-        month = session["day"][:7]
-        entry = by_month.setdefault(month, {
+
+    def month_entry(month):
+        return by_month.setdefault(month, {
             "month": month, "sessions": 0, "energy_kwh": 0.0,
             "cost_dkk": 0.0, "cost_known": True, "covered_kwh": 0.0,
         })
-        entry["sessions"] += 1
-        entry["energy_kwh"] += session["energy_kwh"]
-        if session["cost_dkk"] is None or session["cost_is_partial"]:
-            entry["cost_known"] = False
-        else:
-            entry["cost_dkk"] += session["cost_dkk"]
-            entry["covered_kwh"] += session["cost_covers_kwh"]
+
+    for session in sessions:
+        # A charge that runs from 31 December into 1 January belongs to both
+        # months, in the proportion it was actually drawn in each.
+        parts = _session_days(session)
+        partial = session["cost_dkk"] is None or session["cost_is_partial"]
+        for part in parts:
+            entry = month_entry(part["day"][:7])
+            entry["energy_kwh"] += part["kwh"]
+            if partial or part["cost"] is None:
+                entry["cost_known"] = False
+            else:
+                entry["cost_dkk"] += part["cost"]
+        if not partial and session["cost_covers_kwh"]:
+            # Coverage follows the energy, so the share of a split charge each
+            # month is credited with matches the energy it was given.
+            total = sum(p["kwh"] for p in parts) or 1.0
+            for part in parts:
+                month_entry(part["day"][:7])["covered_kwh"] += (
+                    session["cost_covers_kwh"] * part["kwh"] / total)
+        month_entry(session["day"][:7])["sessions"] += 1
 
     months = []
     for entry in sorted(by_month.values(), key=lambda e: e["month"], reverse=True):
@@ -2547,6 +2622,36 @@ def easee_monthly_charging(sessions, today=None):
     return {"months": months, "average": average}
 
 
+def _session_days(session):
+    """A session's energy and cost split across the local days it ran over.
+
+    Falls back to the whole charge on its start day when no split was
+    recorded, which is what every session looked like before the hourly
+    readings existed.
+
+    The split is scaled to the session's own energy total before it is used.
+    A polled session whose energy is later topped up from Easee's record has
+    a breakdown covering only the part we metered, and day totals that did
+    not add up to the session total would be a worse bug than the one this
+    fixes — the chart and the history would disagree and neither would say
+    why.
+    """
+    days = session.get("daily")
+    energy = session["energy_kwh"]
+    if not days:
+        return [{"day": session["day"], "kwh": energy, "cost": session["cost_dkk"]}]
+
+    total = sum(d["kwh"] for d in days)
+    if total <= 0:
+        return [{"day": session["day"], "kwh": energy, "cost": session["cost_dkk"]}]
+    scale = energy / total
+    if abs(scale - 1.0) < 1e-9:
+        return days
+    return [{"day": d["day"], "kwh": d["kwh"] * scale,
+             "cost": None if d["cost"] is None else d["cost"] * scale}
+            for d in days]
+
+
 def easee_daily_charging(sessions, today=None):
     """Per-day totals for the history chart, oldest first and with the empty
     days present — a gap in a time series has to be a zero, not a missing
@@ -2563,15 +2668,24 @@ def easee_daily_charging(sessions, today=None):
         return []
     by_day = {}
     for session in sessions:
-        entry = by_day.setdefault(
-            session["day"], {"day": session["day"], "kwh": 0.0, "cost": 0.0, "cost_known": True, "sessions": 0}
+        for part in _session_days(session):
+            entry = by_day.setdefault(
+                part["day"], {"day": part["day"], "kwh": 0.0, "cost": 0.0,
+                              "cost_known": True, "sessions": 0}
+            )
+            entry["kwh"] += part["kwh"]
+            if part["cost"] is None:
+                entry["cost_known"] = False
+            else:
+                entry["cost"] += part["cost"]
+        # Counted once, on the day the cable went in. A charge split across
+        # midnight is still one charge, and a session count that rose to two
+        # because of where the clock fell would be a plain lie.
+        start = by_day.setdefault(
+            session["day"], {"day": session["day"], "kwh": 0.0, "cost": 0.0,
+                             "cost_known": True, "sessions": 0}
         )
-        entry["kwh"] += session["energy_kwh"]
-        entry["sessions"] += 1
-        if session["cost_dkk"] is None:
-            entry["cost_known"] = False
-        else:
-            entry["cost"] += session["cost_dkk"]
+        start["sessions"] += 1
 
     days = sorted(by_day)
     cursor = date.fromisoformat(days[0])
