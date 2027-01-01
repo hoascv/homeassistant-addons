@@ -116,7 +116,7 @@ FORFEIT_PAYMENTS_SHOWN = 10
 AHEAD_HORIZON_DAYS = 30
 SEED_START_WEIGHT = 99.7
 SEED_GOAL = {
-    "target_date": "2026-12-28",
+    "target_date": "2027-12-28",
     "target_weight_kg": 105.0,
     "target_body_fat_pct": 15.0,
     "start_date": SEED_START_DATE,

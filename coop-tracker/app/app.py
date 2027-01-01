@@ -82,7 +82,7 @@ except ImportError as e:
     SKLEARN_AVAILABLE = False
     SKLEARN_ERROR = str(e)
 
-APP_VERSION = "1.64.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.65.0"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("COOP_DB_PATH", "/data/coop.db")
 OPTIONS_PATH = os.environ.get("COOP_OPTIONS_PATH", "/data/options.json")
@@ -638,6 +638,8 @@ def init_db():
         ("container_empty", "INTEGER"),
         ("given_away", "INTEGER"),
         ("egg_sizes", "TEXT"),
+        ("broken", "INTEGER"),
+        ("correction", "INTEGER"),
     ):
         if column not in existing_columns:
             conn.execute(f"ALTER TABLE logs ADD COLUMN {column} {coltype}")
@@ -1230,6 +1232,18 @@ def _month_bounds(year, month):
     return start, end
 
 
+# An egg logged as used only stands in for one you would otherwise have
+# bought if you actually ate it. Given away, broken, or struck off to fix a
+# miscount, it left the tally without keeping anything off the shopping list,
+# so all three are held out of Est. savings. They still count against eggs on
+# hand — the egg is gone either way, and that is a different question.
+_SAVED_A_PURCHASE = (
+    "(given_away IS NULL OR given_away = 0) "
+    "AND (broken IS NULL OR broken = 0) "
+    "AND (correction IS NULL OR correction = 0)"
+)
+
+
 def _compute_summary(conn, now, year=None, month=None):
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = today_start - timedelta(days=today_start.weekday())
@@ -1275,12 +1289,12 @@ def _compute_summary(conn, now, year=None, month=None):
 
     eggs_used_total_for_savings = conn.execute(
         "SELECT COALESCE(SUM(count), 0) AS total FROM logs "
-        "WHERE type = 'used' AND (given_away IS NULL OR given_away = 0)"
+        f"WHERE type = 'used' AND {_SAVED_A_PURCHASE}"
     ).fetchone()["total"]
 
     eggs_used_month_for_savings = conn.execute(
         "SELECT COALESCE(SUM(count), 0) AS total FROM logs "
-        "WHERE type = 'used' AND (given_away IS NULL OR given_away = 0) AND ts >= ? AND ts < ?",
+        f"WHERE type = 'used' AND {_SAVED_A_PURCHASE} AND ts >= ? AND ts < ?",
         (month_start.isoformat(), month_end.isoformat()),
     ).fetchone()["total"]
 
@@ -3872,8 +3886,9 @@ def api_entries():
 
 def _normalize_bool_flag(value):
     """Normalizes a JSON boolean (or an already-stored 0/1/None) into what
-    a nullable INTEGER "flag" column should hold — used for both
-    container_empty (feeding) and given_away (used eggs)."""
+    a nullable INTEGER "flag" column should hold — used for
+    container_empty (feeding) and for given_away / broken / correction
+    (used eggs)."""
     return None if value is None else (1 if value else 0)
 
 
@@ -3894,6 +3909,8 @@ def api_log():
     category = data.get("category")
     container_empty = _normalize_bool_flag(data.get("container_empty"))
     given_away = _normalize_bool_flag(data.get("given_away"))
+    broken = _normalize_bool_flag(data.get("broken"))
+    correction = _normalize_bool_flag(data.get("correction"))
     egg_sizes = data.get("egg_sizes")
 
     ts_input = data.get("ts")
@@ -3908,10 +3925,10 @@ def api_log():
     db = get_db()
     cur = db.execute(
         """
-        INSERT INTO logs (type, ts, count, food_type, amount, notes, price, cost, category, container_empty, given_away, egg_sizes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO logs (type, ts, count, food_type, amount, notes, price, cost, category, container_empty, given_away, egg_sizes, broken, correction)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (entry_type, ts, count, food_type, amount, notes, price, cost, category, container_empty, given_away, egg_sizes),
+        (entry_type, ts, count, food_type, amount, notes, price, cost, category, container_empty, given_away, egg_sizes, broken, correction),
     )
     db.commit()
     threading.Thread(target=_push_ha_sensors_async, daemon=True).start()
@@ -3946,13 +3963,16 @@ def api_update_entry(entry_id):
     category = data.get("category", row["category"])
     container_empty = _normalize_bool_flag(data.get("container_empty", row["container_empty"]))
     given_away = _normalize_bool_flag(data.get("given_away", row["given_away"]))
+    broken = _normalize_bool_flag(data.get("broken", row["broken"]))
+    correction = _normalize_bool_flag(data.get("correction", row["correction"]))
     egg_sizes = data.get("egg_sizes", row["egg_sizes"])
 
     db.execute(
         """
         UPDATE logs
         SET ts = ?, count = ?, food_type = ?, amount = ?, notes = ?, price = ?, cost = ?,
-            category = ?, container_empty = ?, given_away = ?, egg_sizes = ?
+            category = ?, container_empty = ?, given_away = ?, egg_sizes = ?,
+            broken = ?, correction = ?
         WHERE id = ?
         """,
         (
@@ -3967,6 +3987,8 @@ def api_update_entry(entry_id):
             container_empty,
             given_away,
             egg_sizes,
+            broken,
+            correction,
             entry_id,
         ),
     )
@@ -4245,6 +4267,7 @@ def api_changes():
 EXPORT_COLUMNS = (
     "id", "type", "ts", "count", "food_type", "amount",
     "notes", "price", "cost", "category", "container_empty", "given_away", "egg_sizes",
+    "broken", "correction",
 )
 
 

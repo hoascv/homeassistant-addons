@@ -176,3 +176,87 @@ def test_update_without_given_away_field_preserves_existing_value(client):
     entries = client.get("/api/entries?type=used").get_json()
     assert entries[0]["given_away"] == 1
     assert entries[0]["notes"] == "for a neighbor"
+
+
+# --- broken eggs and count corrections ----------------------------------------
+# Two more fates for an egg that leaves the tally, carried the same way
+# given_away is: a nullable flag on the used entry rather than a log type of
+# their own, since they answer "what became of it", not "what happened".
+
+
+def test_log_used_egg_broken(client):
+    client.post("/api/log", json={"type": "used", "count": 2, "broken": True})
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["broken"] == 1
+    assert entries[0]["correction"] is None
+
+
+def test_log_used_egg_correction(client):
+    client.post("/api/log", json={"type": "used", "count": 3, "correction": True})
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["correction"] == 1
+    assert entries[0]["broken"] is None
+
+
+def test_log_used_egg_without_the_new_flags_leaves_them_null(client):
+    client.post("/api/log", json={"type": "used", "count": 2})
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["broken"] is None
+    assert entries[0]["correction"] is None
+
+
+def test_broken_and_correction_are_null_for_non_used_entries(client):
+    client.post("/api/log", json={"type": "egg", "count": 1})
+    entries = client.get("/api/entries?type=egg").get_json()
+    assert entries[0]["broken"] is None
+    assert entries[0]["correction"] is None
+
+
+def test_broken_round_trips_through_update(client):
+    created = client.post(
+        "/api/log", json={"type": "used", "count": 1, "broken": False}
+    ).get_json()
+
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["broken"] == 0
+
+    client.put(f"/api/entries/{created['id']}", json={"broken": True})
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["broken"] == 1
+
+
+def test_correction_round_trips_through_update(client):
+    created = client.post(
+        "/api/log", json={"type": "used", "count": 1, "correction": False}
+    ).get_json()
+
+    client.put(f"/api/entries/{created['id']}", json={"correction": True})
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["correction"] == 1
+
+
+def test_update_without_the_new_flags_preserves_them(client):
+    """Editing the note on a broken entry must not quietly make it a normal
+    one — the same guarantee given_away already had."""
+    created = client.post(
+        "/api/log", json={"type": "used", "count": 1, "broken": True}
+    ).get_json()
+
+    client.put(f"/api/entries/{created['id']}", json={"notes": "dropped on the step"})
+
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["broken"] == 1
+    assert entries[0]["notes"] == "dropped on the step"
+
+
+def test_a_correction_can_be_edited_back_off_again(client):
+    """Ticking the box by mistake has to be undoable, which needs the update to
+    accept a false as a real value rather than read it as "unspecified"."""
+    created = client.post(
+        "/api/log", json={"type": "used", "count": 1, "correction": True}
+    ).get_json()
+
+    client.put(f"/api/entries/{created['id']}", json={"correction": False})
+
+    entries = client.get("/api/entries?type=used").get_json()
+    assert entries[0]["correction"] == 0

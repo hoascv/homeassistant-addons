@@ -2,7 +2,7 @@ def test_goal_seeded(client):
     goal = client.get("/api/goal").get_json()
     assert goal["target_weight_kg"] == 105.0
     assert goal["target_body_fat_pct"] == 15.0
-    assert goal["target_date"] == "2026-12-28"
+    assert goal["target_date"] == "2027-12-28"
     assert goal["start_weight_kg"] == 99.7
 
 

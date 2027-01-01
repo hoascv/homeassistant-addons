@@ -837,10 +837,31 @@ The Finances section lives on the **Trends** tab. It is something you look
 at rather than something you do, and the home page is for the six logging
 buttons you came to press.
 
-If you check **Given away** on a Log Used entry (for eggs you hand off
-rather than eat yourself), that egg still counts against "eggs on hand"
-as usual, but is left out of Est. savings — giving an egg away doesn't
-reduce your own grocery bill, so it shouldn't count as money saved.
+A Log Used entry carries three optional checkboxes for what actually
+became of the eggs — **Given away**, **Broken**, and **Correction**. An
+egg can only meet one of those ends, so ticking one clears the others.
+Leave all three alone for the ordinary case: eggs you ate.
+
+Whichever you tick, the eggs still count against "eggs on hand" as
+usual. The egg is gone either way, and that is the point of logging it
+rather than leaving it in the count. What changes is Est. savings, which
+all three are left out of:
+
+- **Given away** — eggs you hand off rather than eat yourself. Giving an
+  egg away doesn't reduce your own grocery bill, so it isn't money saved.
+- **Broken** — cracked in the nest box, dropped on the step. You still
+  have to buy one, so counting it as a saving would pay you for the
+  breakage.
+- **Correction** — the eggs were never really there, or went off and got
+  binned, and you are bringing "eggs on hand" back in line with the
+  basket. Nothing was eaten, so nothing was saved.
+
+In History these read back as what they were: *2 eggs broken*, *3 eggs ·
+correction*. Neither is called "used", because nothing was.
+
+All three are ordinary flags on the entry, so they appear as their own
+columns in the CSV export and flow through the change feed to the
+datalake like everything else.
 
 ### My Flock: individual chickens and breeds
 

@@ -86,7 +86,7 @@ def test_forecast_on_track_for_steady_gain(client, conn):
     assert fc["status"] in ("on_track", "ahead")
     # trend endpoints span the first log to the target date
     assert fc["trend"][0]["ts"] == "2026-07-03"
-    assert fc["trend"][1]["ts"] == "2026-12-28"
+    assert fc["trend"][1]["ts"] == "2027-12-28"
 
 
 def test_body_fat_forecast_needs_two_readings(client, conn):
@@ -105,7 +105,7 @@ def test_body_fat_forecast_needs_two_readings(client, conn):
 
 
 def test_body_fat_forecast_projects_to_goal_date(client, conn):
-    # Steady 21 -> 19 % cut; the goal target is 15 % on 2026-12-28.
+    # Steady 21 -> 19 % cut; the goal target is 15 % on 2027-12-28.
     for day, bf in [("2026-07-17", 21.0), ("2026-07-31", 20.0), ("2026-08-14", 19.0)]:
         conn.execute(
             "INSERT INTO weight_logs (ts, weight_kg, body_fat_pct) VALUES (?, ?, ?)",
@@ -118,7 +118,7 @@ def test_body_fat_forecast_projects_to_goal_date(client, conn):
     # Trend endpoints share the weight forecast's target date, so both panels
     # of the chart line up on one x-axis.
     assert fc["bf_trend"][0]["ts"] == "2026-07-17"
-    assert fc["bf_trend"][1]["ts"] == "2026-12-28"
+    assert fc["bf_trend"][1]["ts"] == "2027-12-28"
     assert fc["bf_trend"][1]["body_fat_pct"] == fc["bf_projected_pct"]
 
 

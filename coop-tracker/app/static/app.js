@@ -134,7 +134,14 @@ async function loadHistory() {
       title = `${entry.count ?? 1} egg${entry.count === 1 ? "" : "s"} sold${entry.price != null ? " · " + fmtMoney(entry.price) : ""}`;
     else if (entry.type === "expense")
       title = `${entry.category || "Expense"}${entry.cost != null ? " · " + fmtMoney(entry.cost) : ""}`;
-    else title = `${entry.count ?? 1} egg${entry.count === 1 ? "" : "s"} used${entry.given_away ? " · given away" : ""}`;
+    else {
+      const eggs = `${entry.count ?? 1} egg${entry.count === 1 ? "" : "s"}`;
+      // Nothing was eaten in either of the first two cases, so neither says
+      // "used". A correction in particular is housekeeping, not consumption.
+      if (entry.broken) title = `${eggs} broken`;
+      else if (entry.correction) title = `${eggs} · correction`;
+      else title = `${eggs} used${entry.given_away ? " · given away" : ""}`;
+    }
 
     li.innerHTML = `
       <span class="icon">${ICONS[entry.type]}</span>
@@ -490,6 +497,14 @@ function openSheet(type, entry = null) {
         <input type="checkbox" name="given_away" id="used-given-away" ${entry && entry.given_away ? "checked" : ""}>
         Given away
       </label>
+      <label class="field-checkbox">
+        <input type="checkbox" name="broken" id="used-broken" ${entry && entry.broken ? "checked" : ""}>
+        Broken
+      </label>
+      <label class="field-checkbox">
+        <input type="checkbox" name="correction" id="used-correction" ${entry && entry.correction ? "checked" : ""}>
+        Correction
+      </label>
       ${dateFieldHtml(tsValue)}
       <div class="field">
         <label>Notes (optional)</label>
@@ -505,6 +520,20 @@ function openSheet(type, entry = null) {
     document.getElementById("inc").addEventListener("click", () => {
       count += 1;
       countValue.textContent = count;
+    });
+    // Boxes rather than a three-way control, because the common entry ticks
+    // none of them. An egg can only meet one of these ends, though, so
+    // ticking one clears the others instead of recording a contradiction.
+    const fates = ["used-given-away", "used-broken", "used-correction"].map((id) =>
+      document.getElementById(id)
+    );
+    fates.forEach((box) => {
+      box.addEventListener("change", () => {
+        if (!box.checked) return;
+        fates.filter((other) => other !== box).forEach((other) => {
+          other.checked = false;
+        });
+      });
     });
   }
 
@@ -554,6 +583,8 @@ sheetForm.addEventListener("submit", async (e) => {
     payload.count = parseInt(document.getElementById("count-value").textContent, 10);
     payload.notes = sheetForm.notes.value || null;
     payload.given_away = document.getElementById("used-given-away").checked;
+    payload.broken = document.getElementById("used-broken").checked;
+    payload.correction = document.getElementById("used-correction").checked;
   }
 
   const saveBtn = sheetForm.querySelector('button[type="submit"]');

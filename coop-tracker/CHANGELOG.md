@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.65.0
+
+- **Broken eggs and count corrections can be logged.** Until now the only
+  honest place for a cracked egg was the notes box, where nothing could count
+  it, and the alternative — logging it as used — booked the supermarket price
+  as money you'd saved. Log Used now carries **Broken** and **Correction**
+  alongside Given away. All three take the eggs off "eggs on hand" as before
+  and stay out of Est. savings, because none of them kept an egg off the
+  shopping list. An egg meets one end, not two, so ticking one box clears the
+  others. History says what happened rather than calling it used: *2 eggs
+  broken*, *3 eggs · correction*. Both appear in the CSV export.
+
 ## 1.64.0
 
 - **A tub closed by mistake can be put back.** Fed and Binned are one tap on a
