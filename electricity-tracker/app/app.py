@@ -1,3 +1,4 @@
+import bisect
 import calendar
 import hmac
 import html
@@ -22,7 +23,7 @@ import eloverblik
 import saveeye
 import easee
 
-APP_VERSION = "1.26.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.27.0"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("ELECTRICITY_DB_PATH", "/data/electricity.db")
 OPTIONS_PATH = os.environ.get("ELECTRICITY_OPTIONS_PATH", "/data/options.json")
@@ -390,6 +391,34 @@ def init_db():
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS tariff_periods (
+            -- Tariffs change on a date and apply from it until the next one.
+            -- Without this, every hour ever recorded is priced at whatever
+            -- the settings say today: when Elektrus doubled its rates on
+            -- 2027-01-01, entering the new ones silently repriced all of
+            -- 2026 at them. The figures were not slightly off, they were
+            -- answering a different question.
+            valid_from TEXT PRIMARY KEY,   -- local date, 'YYYY-MM-DD'
+            grid_tariff_low REAL,
+            grid_tariff_normal REAL,
+            grid_tariff_high REAL,
+            grid_tariff_low_start TEXT,
+            grid_tariff_low_end TEXT,
+            grid_tariff_high_start TEXT,
+            grid_tariff_high_end TEXT,
+            grid_tariff_high_weekdays TEXT,
+            grid_tariff_high_months TEXT,
+            transmission_tariff REAL,
+            electricity_tax REAL,
+            vat_rate REAL,
+            supplier_markup REAL,
+            note TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS easee_hourly_energy (
             charger_id TEXT NOT NULL,
             -- The hour this energy was metered in, normalised to the top of
@@ -517,14 +546,82 @@ def _price_rows(conn, start_local, end_local, price_area):
     ).fetchall()
 
 
+# Every field a tariff period may override. Anything absent from a period
+# falls through to the add-on's current settings, so a period can record just
+# the one rate that changed.
+TARIFF_FIELDS = (
+    "grid_tariff_low", "grid_tariff_normal", "grid_tariff_high",
+    "grid_tariff_low_start", "grid_tariff_low_end",
+    "grid_tariff_high_start", "grid_tariff_high_end",
+    "grid_tariff_high_weekdays", "grid_tariff_high_months",
+    "transmission_tariff", "electricity_tax", "vat_rate", "supplier_markup",
+)
+
+
+def load_tariff_periods(conn):
+    """Recorded tariff periods, oldest first.
+
+    Deliberately not in TRACKED_TABLES: this is configuration, not
+    measurement. A downstream consumer reproducing a cost needs the rates,
+    but it needs them as the reference data they are, not as a change feed
+    of readings.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT * FROM tariff_periods ORDER BY valid_from"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    out = []
+    for row in rows:
+        keys = row.keys()
+        period = {"valid_from": row["valid_from"],
+                  "note": row["note"] if "note" in keys else None}
+        for field in TARIFF_FIELDS:
+            if field in keys and row[field] is not None:
+                period[field] = row[field]
+        out.append(period)
+    return out
+
+
+def tariff_resolver(opts, periods):
+    """A function from a local datetime to the options in force then.
+
+    Before the earliest recorded period there is nothing better to go on than
+    the current settings, which is exactly what the add-on did everywhere
+    before periods existed. Saying "we do not know what the rate was in 2024"
+    by refusing to price it would be worse than pricing it the old way.
+    """
+    if not periods:
+        return lambda _dt: opts
+    starts = [p["valid_from"] for p in periods]
+    resolved = []
+    for period in periods:
+        merged = dict(opts)
+        merged.update({k: v for k, v in period.items()
+                       if k in TARIFF_FIELDS})
+        resolved.append(merged)
+
+    def at(dt_local):
+        day = dt_local.date().isoformat()
+        index = bisect.bisect_right(starts, day) - 1
+        return resolved[index] if index >= 0 else opts
+
+    return at
+
+
 def quarter_prices_with_total(conn, start_local, end_local, price_area, opts):
     """Quarter-hourly prices in [start_local, end_local), each with the full
     end-user total — the native resolution of the day-ahead market since
     2025-10-01."""
     out = []
+    # Resolved once for the whole range rather than per row: the lookup is a
+    # bisect, but rebuilding the merged option dicts for every quarter-hour of
+    # a year would not be.
+    at = tariff_resolver(opts, load_tariff_periods(conn))
     for row in _price_rows(conn, start_local, end_local, price_area):
         dt = datetime.fromisoformat(row["time_dk"])
-        total, components = compute_total_price(row["spot_price_dkk_kwh"], dt, opts)
+        total, components = compute_total_price(row["spot_price_dkk_kwh"], dt, at(dt))
         out.append({"time_dk": row["time_dk"], "total_dkk_kwh": round(total, 4), **components})
     return out
 
@@ -3749,6 +3846,71 @@ def api_health():
 
 TRACKED_TABLES = ("prices", "consumption", "saveeye_samples", "easee_samples",
                   "easee_cloud_sessions", "easee_hourly_energy", "ev_trips")
+
+
+@app.route("/api/tariff-periods", methods=["GET"])
+def api_tariff_periods():
+    """The recorded tariff periods, oldest first, with the settings that are
+    used before the earliest one."""
+    db = get_db()
+    opts = get_price_options(_read_options())
+    return jsonify({
+        "periods": load_tariff_periods(db),
+        "fields": list(TARIFF_FIELDS),
+        # What an hour earlier than every recorded period is priced at.
+        "fallback": {field: opts.get(field) for field in TARIFF_FIELDS},
+    })
+
+
+@app.route("/api/tariff-periods", methods=["POST"])
+def api_put_tariff_period():
+    """Record (or correct) the tariffs in force from a date.
+
+    Upsert on the date: re-sending one fixes a number rather than leaving two
+    rows claiming different rates for the same day.
+    """
+    body = request.get_json(silent=True) or {}
+    valid_from = str(body.get("valid_from") or "").strip()
+    try:
+        date.fromisoformat(valid_from)
+    except ValueError:
+        return jsonify({"error": "valid_from must be a YYYY-MM-DD date"}), 400
+
+    values = {}
+    for field in TARIFF_FIELDS:
+        if field not in body or body[field] is None:
+            continue
+        raw = body[field]
+        if field.endswith(("_start", "_end", "_weekdays", "_months")):
+            values[field] = str(raw)
+            continue
+        try:
+            values[field] = float(raw)
+        except (TypeError, ValueError):
+            return jsonify({"error": f"{field} must be a number"}), 400
+    if not values:
+        return jsonify({"error": "a period must set at least one tariff field"}), 400
+
+    columns = ["valid_from", "note", "created_at", *values]
+    params = [valid_from, (body.get("note") or None), _now_iso(), *values.values()]
+    db = get_db()
+    db.execute(
+        f"INSERT OR REPLACE INTO tariff_periods ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' * len(columns))})",
+        params,
+    )
+    db.commit()
+    return jsonify({"ok": True, "periods": load_tariff_periods(db)})
+
+
+@app.route("/api/tariff-periods/<valid_from>", methods=["DELETE"])
+def api_delete_tariff_period(valid_from):
+    db = get_db()
+    cur = db.execute("DELETE FROM tariff_periods WHERE valid_from = ?", (valid_from,))
+    db.commit()
+    if not cur.rowcount:
+        return jsonify({"error": "no period starts on that date"}), 404
+    return jsonify({"ok": True, "periods": load_tariff_periods(db)})
 
 
 @app.route("/api/stats")

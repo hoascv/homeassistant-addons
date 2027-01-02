@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.27.0
+
+- **Tariffs now have dates, and history is priced at the rates of its own
+  time.** The add-on held one set of tariffs and applied them to every hour
+  it had ever recorded. That stayed invisible until a rate actually moved.
+  Elektrus roughly doubled Nettarif C on 2027-01-01 — the 17–21 band went
+  from 40.79 to 83.50 øre including VAT — and entering the new figures
+  silently repriced the whole of 2026 at them. The numbers were not slightly
+  off; they were answering a different question, and nothing warned, because
+  nothing in the model knew a tariff has a start date.
+
+  A new `tariff_periods` table records what was in force from a given date.
+  Each priced hour resolves to the newest period that had begun by then. A
+  period overrides only the fields it records, so noting one changed rate
+  does not blank the others.
+
+  An hour earlier than every recorded period is priced at the current
+  settings — exactly what the add-on did everywhere before this existed. An
+  empty table therefore behaves identically to 1.26.0, which is what every
+  install has on upgrade.
+
+  Managed over `GET`, `POST` and `DELETE /api/tariff-periods`. There is no
+  UI for it yet: the data model and the pricing are the part that has to be
+  right first, and a settings panel that writes the wrong shape would be
+  harder to take back than one that does not exist.
+
+  The table is deliberately not in `TRACKED_TABLES`. It is reference data,
+  not measurement, and a change feed of readings is the wrong shape for it.
+
 ## 1.26.0
 
 - **Energy the polls missed is spread across the time it could have been
