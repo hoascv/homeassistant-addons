@@ -989,3 +989,64 @@ def test_the_stale_reading_is_noted_so_it_can_be_explained(conn, monkeypatch):
     _stub_charger(monkeypatch, old.isoformat())
     electricityapp.sync_easee(conn, OPTS)
     assert electricityapp._get_app_state(conn, "last_easee_stale_reading") is not None
+
+
+# --- idle readings are kept; readings claiming power must be fresh ---------
+#
+# Observed live on 1.25.0: the card read "COMPLETED · 31 min ago" in stale
+# styling, for a charger that had simply finished charging and was sitting
+# quiet. The observations endpoint reports last known values, so an idle
+# charger stops restating itself; every poll fetched the same ageing stamp,
+# the 15-minute window rejected it, and no sample was written. Nothing was
+# broken and the dashboard said otherwise.
+
+def _reading(power_w, status, minutes_old):
+    return {
+        "status": status,
+        "total_power_w": power_w,
+        "session_energy_kwh": 1.5,
+        "lifetime_energy_kwh": 100.0,
+        "reason_for_no_current": None,
+        "observed_at": (datetime.now(timezone.utc)
+                        - timedelta(minutes=minutes_old)).isoformat(),
+    }
+
+
+def _poll(conn, monkeypatch, reading):
+    monkeypatch.setattr(easee, "login", lambda *a, **k: {
+        "access_token": "acc-1", "refresh_token": "ref-1", "expires_at": 9999999999.0})
+    monkeypatch.setattr(easee, "get_chargers",
+                        lambda access_token: [{"id": "EH1", "name": "Garage"}])
+    monkeypatch.setattr(easee, "get_charger_state",
+                        lambda access_token, charger_id: reading)
+    electricityapp.sync_easee(conn, {"easee_enabled": True,
+                                     "easee_username": "user@example.com",
+                                     "easee_password": "pw"})
+    return conn.execute("SELECT COUNT(*) AS n FROM easee_samples").fetchone()["n"]
+
+
+def test_an_idle_reading_half_an_hour_old_is_still_stored(conn, monkeypatch):
+    assert _poll(conn, monkeypatch, _reading(0.0, "COMPLETED", 31)) == 1
+
+
+def test_a_reading_claiming_power_must_still_be_fresh(conn, monkeypatch):
+    # The dangerous case, and the reason the window exists: believe a frozen
+    # 7 kW for an hour and the add-on records 7 kWh that never flowed.
+    assert _poll(conn, monkeypatch, _reading(7200.0, "CHARGING", 31)) == 0
+
+
+def test_a_fresh_reading_claiming_power_is_stored(conn, monkeypatch):
+    assert _poll(conn, monkeypatch, _reading(7200.0, "CHARGING", 3)) == 1
+
+
+def test_an_idle_reading_old_enough_to_mean_offline_is_not_stored(conn, monkeypatch):
+    # Seven hours of silence is a charger that is not reporting, not a parked
+    # car, and the gap in the samples is the honest record of it.
+    assert _poll(conn, monkeypatch, _reading(0.0, "COMPLETED", 60 * 7)) == 0
+
+
+def test_a_stored_idle_reading_keeps_the_card_current(conn, monkeypatch):
+    # The point of the whole change: measured_at is the poll time, so storing
+    # the reading is what stops the card reporting a dead poll.
+    _poll(conn, monkeypatch, _reading(0.0, "COMPLETED", 31))
+    assert electricityapp._get_app_state(conn, "last_easee_sync") is not None

@@ -114,9 +114,14 @@ the only live one, and it is the one that breaks: it depends on whichever
 endpoint Easee currently serves charger state from, and they withdrew the
 previous one on 1 September 2026. Since 1.24.0 it reads per-field
 observations instead. Those report each field's *last* known value rather than
-a snapshot, so a reading that is more than three polling ticks old is
-discarded rather than stored — an offline charger produces a visible gap, not
-a phantom charging session.
+a snapshot, so a reading has to prove it is current before it is stored — an
+offline charger produces a visible gap, not a phantom charging session.
+
+How current depends on what the reading claims. One claiming power is kept
+only if it is less than three polling ticks old: believing a frozen "7 kW"
+would record energy that never flowed. One claiming no power is kept for up
+to six hours, because an idle charger that has not changed is still idle, and
+a car left parked should not make the dashboard look broken.
 
 **The session record** is Easee's own history and the authority on how much
 energy a charge delivered. What it does not give is shape: `carConnected` and

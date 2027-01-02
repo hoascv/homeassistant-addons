@@ -30,6 +30,21 @@
   charging. It matters when the poll stops mid-charge, which is what it did
   for four months.
 
+- **A parked car no longer looks like a dead poll.** The card read
+  "COMPLETED · 31 min ago" in stale styling for a charger that had finished
+  charging and gone quiet. The observations endpoint reports last known
+  values, so an idle charger stops restating itself; every poll fetched the
+  same ageing timestamp, the fifteen-minute freshness test rejected it, and
+  no sample was written. Nothing was wrong and the dashboard said otherwise.
+
+  One window was serving two different risks. A stale reading that claims
+  power invents energy — believe a frozen 7 kW for an hour and the add-on
+  records 7 kWh that never flowed — so it must be fresh or discarded. A
+  stale reading that claims nothing asserts nothing: an idle charger that
+  has not changed is still idle. Readings claiming power keep the fifteen
+  minutes; idle ones are accepted for six hours, past which the charger is
+  not reporting at all and the gap is the honest record.
+
 ## 1.25.0
 
 - **A charge that runs past midnight is now drawn on both days.** A session

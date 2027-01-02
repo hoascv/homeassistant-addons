@@ -65,6 +65,11 @@ EASEE_HOURLY_CHUNK_DAYS = 28
 # reading of now, and storing it under the current timestamp would put a
 # fiction in the history that nothing downstream could detect.
 EASEE_OBSERVATION_MAX_AGE_SECONDS = 900
+# A reading that claims no power makes no claim that can go stale dangerously:
+# an idle charger that has not changed is still idle. It is kept far longer, so
+# a parked car does not look like a dead poll. Past this, the charger is not
+# reporting at all and the gap is the honest record.
+EASEE_IDLE_OBSERVATION_MAX_AGE_SECONDS = 6 * 3600
 
 app = Flask(__name__)
 
@@ -1390,8 +1395,20 @@ def sync_easee(conn, options, now=None):
         _log("Easee sync: reading carries no timestamp, so its age cannot be "
              "judged; not stored")
         return
+    # Two different risks, and one window cannot serve both. A stale reading
+    # that claims power invents energy: believe a frozen "7 kW" for an hour and
+    # the add-on records 7 kWh that never flowed, so it must be fresh or
+    # discarded. A stale reading that claims nothing asserts nothing — the
+    # observations endpoint returns last known values, so a charger sitting
+    # idle simply stops restating itself, and discarding those left the
+    # dashboard reporting a dead poll for a car that was merely parked.
+    idle = not state["total_power_w"] and easee.effective_status(
+        state["status"], state["total_power_w"],
+        state.get("reason_for_no_current")) != "CHARGING"
+    limit = (EASEE_IDLE_OBSERVATION_MAX_AGE_SECONDS if idle
+             else EASEE_OBSERVATION_MAX_AGE_SECONDS)
     age = (now - observed_at).total_seconds()
-    if age > EASEE_OBSERVATION_MAX_AGE_SECONDS:
+    if age > limit:
         # Not an error and not worth a line every five minutes; the charger is
         # simply not talking to Easee. The gap in the samples is the honest
         # record of that, and the dashboard reports the silence from
