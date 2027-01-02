@@ -22,7 +22,7 @@ import eloverblik
 import saveeye
 import easee
 
-APP_VERSION = "1.25.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.26.0"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("ELECTRICITY_DB_PATH", "/data/electricity.db")
 OPTIONS_PATH = os.environ.get("ELECTRICITY_OPTIONS_PATH", "/data/options.json")
@@ -65,6 +65,11 @@ EASEE_HOURLY_CHUNK_DAYS = 28
 # reading of now, and storing it under the current timestamp would put a
 # fiction in the history that nothing downstream could detect.
 EASEE_OBSERVATION_MAX_AGE_SECONDS = 900
+# A reading that claims no power makes no claim that can go stale dangerously:
+# an idle charger that has not changed is still idle. It is kept far longer, so
+# a parked car does not look like a dead poll. Past this, the charger is not
+# reporting at all and the gap is the honest record.
+EASEE_IDLE_OBSERVATION_MAX_AGE_SECONDS = 6 * 3600
 
 app = Flask(__name__)
 
@@ -352,6 +357,14 @@ def init_db():
             session_energy_kwh REAL,       -- resets at the start of each charging session
             total_power_w REAL,
             reason_for_no_current INTEGER, -- Easee's reasonForNoCurrent code, when it gave one
+            -- When Easee last refreshed the reading, as distinct from when we
+            -- polled it. The observations endpoint serves last known values,
+            -- so for an idle charger these are hours apart, and a row that
+            -- recorded only the poll time asserted a measurement at a moment
+            -- nothing was measured. Nullable: rows written before 1.26.0 have
+            -- no honest value and backfilling the poll time would manufacture
+            -- exactly the claim this column exists to expose.
+            observed_at TEXT,
             fetched_at TEXT NOT NULL,
             PRIMARY KEY (ts_utc, charger_id)
         )
@@ -426,6 +439,10 @@ def _migrate_columns(conn):
         # release genuinely have no reason recorded, and inventing 0 ("nothing
         # wrong") for them would assert something never observed.
         conn.execute("ALTER TABLE easee_samples ADD COLUMN reason_for_no_current INTEGER")
+    if "observed_at" not in easee_cols:
+        # Added in 1.26.0, alongside the longer window for idle readings. Left
+        # NULL for older rows for the same reason as above.
+        conn.execute("ALTER TABLE easee_samples ADD COLUMN observed_at TEXT")
 
 
 # --- Price calculation ---
@@ -1390,8 +1407,20 @@ def sync_easee(conn, options, now=None):
         _log("Easee sync: reading carries no timestamp, so its age cannot be "
              "judged; not stored")
         return
+    # Two different risks, and one window cannot serve both. A stale reading
+    # that claims power invents energy: believe a frozen "7 kW" for an hour and
+    # the add-on records 7 kWh that never flowed, so it must be fresh or
+    # discarded. A stale reading that claims nothing asserts nothing — the
+    # observations endpoint returns last known values, so a charger sitting
+    # idle simply stops restating itself, and discarding those left the
+    # dashboard reporting a dead poll for a car that was merely parked.
+    idle = not state["total_power_w"] and easee.effective_status(
+        state["status"], state["total_power_w"],
+        state.get("reason_for_no_current")) != "CHARGING"
+    limit = (EASEE_IDLE_OBSERVATION_MAX_AGE_SECONDS if idle
+             else EASEE_OBSERVATION_MAX_AGE_SECONDS)
     age = (now - observed_at).total_seconds()
-    if age > EASEE_OBSERVATION_MAX_AGE_SECONDS:
+    if age > limit:
         # Not an error and not worth a line every five minutes; the charger is
         # simply not talking to Easee. The gap in the samples is the honest
         # record of that, and the dashboard reports the silence from
@@ -1403,8 +1432,9 @@ def sync_easee(conn, options, now=None):
     ts = _now_iso()
     conn.execute(
         "INSERT OR REPLACE INTO easee_samples "
-        "(ts_utc, charger_id, status, session_energy_kwh, total_power_w, reason_for_no_current, fetched_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "(ts_utc, charger_id, status, session_energy_kwh, total_power_w, "
+        "reason_for_no_current, observed_at, fetched_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
             ts,
             charger_id,
@@ -1412,6 +1442,11 @@ def sync_easee(conn, options, now=None):
             state["session_energy_kwh"],
             state["total_power_w"],
             state.get("reason_for_no_current"),
+            # The stamp Easee gave, not the one we made up. For an idle
+            # charger accepted under the six-hour window these differ by
+            # hours, and without this the row would claim a measurement that
+            # was never taken, with nothing able to contradict it.
+            observed_at.isoformat(),
             ts,
         ),
     )
@@ -2237,38 +2272,36 @@ def _overlaps(session, start, end):
     return session_start >= start - slack and session_end <= end + slack
 
 
-def _daily_with_tail(session, missing, tail_cost):
-    """The session's day split, with energy the polls missed added to the day
-    its cost was charged to.
+def _daily_plus(days, additions):
+    """A day split with more per-day energy folded into it, oldest first."""
+    if not days:
+        return None
+    out = {d["day"]: dict(d) for d in days}
+    for add in additions:
+        cur = out.setdefault(add["day"], {"day": add["day"], "kwh": 0.0, "cost": 0.0})
+        cur["kwh"] = round(cur["kwh"] + add["kwh"], 3)
+        if add["cost"] is None or cur["cost"] is None:
+            cur["cost"] = None
+        else:
+            cur["cost"] = round(cur["cost"] + add["cost"], 2)
+    return [out[key] for key in sorted(out)]
 
-    `_reconcile_one` prices the missing energy at the hour the polled session
-    ended in, on the reasoning that that is the only hour it can have happened
-    in. The day split has to follow the same reasoning or the two contradict
-    each other about one charge: left alone, `_session_days` would scale the
-    metered shape up to the new total and spread the missing energy back over
-    every day that was polled. Where the polls only caught the first evening
-    of an overnight charge, that puts all of it on the first day — which is
-    the exact fault this split exists to fix, returning by another door.
+
+def _daily_with_tail(session, missing, tail_cost):
+    """Energy the polls missed, all on the day the polls stopped.
+
+    The fallback for when the tail cannot be spread: no unplug time, or an
+    unplug at or before the last poll. It inherits `_reconcile_one`'s older
+    premise that the missing energy belongs to the closing hour, which is
+    sound only when the polls ran to within a tick of the unplug — but with
+    no end time there is nothing better to reason from.
     """
     days = session.get("daily")
     if not days:
         return None
     end_day = (datetime.fromisoformat(session["ended_at"])
                .astimezone(LOCAL_TZ).date().isoformat())
-    out = [dict(d) for d in days]
-    for day in out:
-        if day["day"] == end_day:
-            break
-    else:
-        day = {"day": end_day, "kwh": 0.0, "cost": 0.0}
-        out.append(day)
-        out.sort(key=lambda d: d["day"])
-    day["kwh"] = round(day["kwh"] + missing, 3)
-    if tail_cost is None or day["cost"] is None:
-        day["cost"] = None
-    else:
-        day["cost"] = round(day["cost"] + tail_cost, 2)
-    return out
+    return _daily_plus(days, [{"day": end_day, "kwh": missing, "cost": tail_cost}])
 
 
 def _reconcile_one(session, entry, price_at_hour):
@@ -2285,21 +2318,55 @@ def _reconcile_one(session, entry, price_at_hour):
         merged["energy_kwh"] = round(max(cloud_energy, polled_energy), 3)
         return _recost(merged, session["cost_dkk"], session["cost_covers_kwh"])
 
-    # The missing energy was delivered between the last poll and the unplug, so
-    # it was priced at the hour the polled session ended in — the only hour it
-    # can have happened in.
-    price = price_at_hour(datetime.fromisoformat(session["ended_at"]))
     # Energy inferred rather than metered, so the split stops claiming to be
     # measured — whatever it is worth, it is no longer a reading.
     merged["daily_is_estimated"] = True
-    if price is None or session["cost_dkk"] is None:
-        merged["daily"] = _daily_with_tail(session, missing, None)
+
+    # The missing energy was delivered between the last poll and the unplug.
+    # That is a span, not an instant, and treating it as one hour was wrong in
+    # the only case where `missing` is ever large: the polls stopping partway
+    # through a charge. Then the closing hour is simply where the record ends,
+    # not where the current flowed — an overnight charge polled to 23:00 and
+    # unplugged at 11:33 had eleven hours of charging after the last sample,
+    # and billing all of it at the 23:00 rate, on the 30th, is wrong twice
+    # over.
+    #
+    # So the tail is spread across the span it actually covers and priced hour
+    # by hour, which is what a cloud-only session already does with energy
+    # nothing watched. Evenly, because nothing here knows the shape — the
+    # honest admission is `daily_is_estimated`, set above, not a pretence of
+    # precision about where in those eleven hours the energy went.
+    tail_start = datetime.fromisoformat(session["ended_at"])
+    tail_end = entry.get("_end")
+    per_day = {}
+    tail_cost = tail_covered = None
+    if tail_end is not None and tail_end > tail_start:
+        tail_cost, tail_covered = _spread_cost(
+            tail_start, tail_end, missing, price_at_hour, per_day=per_day)
+
+    if not per_day:
+        # No unplug time, or an unplug no later than the last poll. Fall back
+        # to the closing hour, which is all there is to go on.
+        price = price_at_hour(tail_start)
+        if price is None or session["cost_dkk"] is None:
+            merged["daily"] = _daily_with_tail(session, missing, None)
+            return _recost(merged, session["cost_dkk"], session["cost_covers_kwh"])
+        merged["daily"] = _daily_with_tail(session, missing, missing * price)
+        return _recost(
+            merged,
+            round(session["cost_dkk"] + missing * price, 2),
+            round((session["cost_covers_kwh"] or 0.0) + missing, 3),
+        )
+
+    merged["daily"] = _daily_plus(session.get("daily"), _rounded_days(per_day))
+    if tail_cost is None or session["cost_dkk"] is None:
+        # Some or all of the tail's hours had no price. The energy is still
+        # counted; the cost stays where it was and `_recost` marks it partial.
         return _recost(merged, session["cost_dkk"], session["cost_covers_kwh"])
-    merged["daily"] = _daily_with_tail(session, missing, missing * price)
     return _recost(
         merged,
-        round(session["cost_dkk"] + missing * price, 2),
-        round((session["cost_covers_kwh"] or 0.0) + missing, 3),
+        round(session["cost_dkk"] + tail_cost, 2),
+        round((session["cost_covers_kwh"] or 0.0) + tail_covered, 3),
     )
 
 

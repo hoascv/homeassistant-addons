@@ -114,9 +114,14 @@ the only live one, and it is the one that breaks: it depends on whichever
 endpoint Easee currently serves charger state from, and they withdrew the
 previous one on 1 September 2026. Since 1.24.0 it reads per-field
 observations instead. Those report each field's *last* known value rather than
-a snapshot, so a reading that is more than three polling ticks old is
-discarded rather than stored — an offline charger produces a visible gap, not
-a phantom charging session.
+a snapshot, so a reading has to prove it is current before it is stored — an
+offline charger produces a visible gap, not a phantom charging session.
+
+How current depends on what the reading claims. One claiming power is kept
+only if it is less than three polling ticks old: believing a frozen "7 kW"
+would record energy that never flowed. One claiming no power is kept for up
+to six hours, because an idle charger that has not changed is still idle, and
+a car left parked should not make the dashboard look broken.
 
 **The session record** is Easee's own history and the authority on how much
 energy a charge delivered. What it does not give is shape: `carConnected` and
@@ -151,11 +156,12 @@ which was to call the whole charge the first day's and leave the second
 reading zero. Backfilling the hourly readings turns the guess into a
 measurement for past charges too.
 
-If the add-on was running but only caught part of a charge, the energy it
-did not see is placed on the day the polling stopped, which is the day its
-cost is charged to. That keeps the money and the energy on the same day, but
-it does mean an interrupted overnight charge can still show its second day
-light. Such a charge is marked as estimated rather than measured.
+If the add-on was running but only caught part of a charge, the energy it did
+not see is spread across the time between its last reading and the unplug,
+and priced at the rates of those hours. So a charge the add-on stopped
+watching at midnight still reports energy on the following day, where it was
+drawn. Such a charge is marked as estimated rather than measured: the amount
+is Easee's, the timing within that stretch is an even guess.
 
 The **session count** is not divided. One charge is one charge, whatever the
 clock did while it ran, so it is counted on the day it was plugged in.

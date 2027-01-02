@@ -1,5 +1,60 @@
 # Changelog
 
+## 1.26.0
+
+- **Energy the polls missed is spread across the time it could have been
+  drawn in, and priced hour by hour.** 1.25.0 filed it all at the hour
+  polling stopped, to keep it on the same day as its cost. That reasoning
+  holds when the polls ran to within a tick of the unplug, and fails in the
+  only case where the missing amount is ever large: polling stopping partway
+  through a charge. Then the closing hour is where the *record* ends, not
+  where the current flowed.
+
+  An overnight charge polled until 23:00 and unplugged at 11:33 had eleven
+  hours of charging after its last sample. Billing all of it at the 23:00
+  rate, on the previous day, was wrong twice over — and left the second day
+  of the charge reading zero, which is the fault 1.25.0 set out to fix,
+  arriving by another door.
+
+  The unplug time was already to hand in the reconciliation. The tail is now
+  spread across the span from the last poll to it, exactly as a charge
+  nothing watched at all is handled, so it lands on the days it can actually
+  have been drawn on and is priced at each of their rates. Evenly, because
+  nothing knows its shape — the honest admission is the estimated flag, not
+  a pretence of precision.
+
+  Where there is no unplug time, or it is no later than the last poll, the
+  closing-hour behaviour remains as the fallback.
+
+  With the poll healthy this moves nothing: the gap is a few minutes of
+  charging. It matters when the poll stops mid-charge, which is what it did
+  for four months.
+
+- **A parked car no longer looks like a dead poll.** The card read
+  "COMPLETED · 31 min ago" in stale styling for a charger that had finished
+  charging and gone quiet. The observations endpoint reports last known
+  values, so an idle charger stops restating itself; every poll fetched the
+  same ageing timestamp, the fifteen-minute freshness test rejected it, and
+  no sample was written. Nothing was wrong and the dashboard said otherwise.
+
+  One window was serving two different risks. A stale reading that claims
+  power invents energy — believe a frozen 7 kW for an hour and the add-on
+  records 7 kWh that never flowed — so it must be fresh or discarded. A
+  stale reading that claims nothing asserts nothing: an idle charger that
+  has not changed is still idle. Readings claiming power keep the fifteen
+  minutes; idle ones are accepted for six hours, past which the charger is
+  not reporting at all and the gap is the honest record.
+
+  Samples now also record **when Easee observed the reading**, separately
+  from when it was polled. Without that the wider window would be bought by
+  putting a fiction in the history: an idle reading refreshed five hours ago
+  stored under the current timestamp, claiming a measurement at a moment
+  nothing was measured, with no column able to contradict it. The two stamps
+  are hours apart for a quiet charger, and the gap between them is what
+  distinguishes one that has stopped reporting from one that is simply
+  parked. Older rows stay NULL — backfilling the poll time would manufacture
+  exactly the claim the column exists to expose.
+
 ## 1.25.0
 
 - **A charge that runs past midnight is now drawn on both days.** A session
