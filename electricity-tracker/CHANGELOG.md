@@ -21,10 +21,16 @@
   empty table therefore behaves identically to 1.26.0, which is what every
   install has on upgrade.
 
-  Managed over `GET`, `POST` and `DELETE /api/tariff-periods`. There is no
-  UI for it yet: the data model and the pricing are the part that has to be
-  right first, and a settings panel that writes the wrong shape would be
-  harder to take back than one that does not exist.
+  **Settings → Tariff history** lists what has been recorded and takes a new
+  change. Only the boxes you fill in are sent, because a blank has to mean
+  "unchanged" rather than zero.
+
+  Also managed over `GET`, `POST` and `DELETE /api/tariff-periods`. The list
+  fields there take either a list or a comma-separated string and refuse
+  anything else: `[1, 2, 3]` was previously coerced with `str()` into
+  `"[1, 2, 3]"`, which read back as Tuesday alone, so the period claimed the
+  peak rate applied on Tuesdays and the API reported success. Silently wrong
+  prices is the failure this feature exists to remove.
 
   The table is deliberately not in `TRACKED_TABLES`. It is reference data,
   not measurement, and a change feed of readings is the wrong shape for it.

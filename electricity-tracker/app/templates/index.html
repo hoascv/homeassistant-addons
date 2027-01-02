@@ -335,6 +335,50 @@
     <button type="button" class="btn-secondary full" id="easee-backfill-btn">Backfill hourly energy from Easee</button>
     <div id="easee-backfill-result"></div>
 
+    <!-- Tariffs change on a date. Without somewhere to say so, entering
+         today's rates reprices every hour ever recorded at them. -->
+    <h3>Tariff history</h3>
+    <p class="muted">
+      Network tariffs change on a date. Recording the change here means last
+      winter keeps last winter's rates instead of being recalculated at this
+      year's. Hours before the earliest entry use whatever the
+      <strong>Configuration</strong> tab says now.
+    </p>
+    <div id="tariff-periods-list"></div>
+    <details id="tariff-period-form">
+      <summary>Record a tariff change</summary>
+      <label class="field">
+        <span>In force from</span>
+        <input type="date" id="tp-valid-from">
+      </label>
+      <p class="muted">Leave a rate blank to keep whatever the Configuration tab says.</p>
+      <label class="field"><span>Grid tariff, low (kr/kWh)</span>
+        <input type="number" step="0.0001" id="tp-grid_tariff_low"></label>
+      <label class="field"><span>Grid tariff, normal (kr/kWh)</span>
+        <input type="number" step="0.0001" id="tp-grid_tariff_normal"></label>
+      <label class="field"><span>Grid tariff, peak (kr/kWh)</span>
+        <input type="number" step="0.0001" id="tp-grid_tariff_high"></label>
+      <label class="field"><span>Transmission tariff (kr/kWh)</span>
+        <input type="number" step="0.0001" id="tp-transmission_tariff"></label>
+      <label class="field"><span>Elafgift (kr/kWh)</span>
+        <input type="number" step="0.0001" id="tp-electricity_tax"></label>
+      <label class="field"><span>Supplier markup (kr/kWh)</span>
+        <input type="number" step="0.0001" id="tp-supplier_markup"></label>
+      <label class="field"><span>VAT rate (0.25 = 25%)</span>
+        <input type="number" step="0.01" id="tp-vat_rate"></label>
+      <details>
+        <summary>Band windows, if they changed too</summary>
+        <label class="field"><span>Low from</span><input type="time" id="tp-grid_tariff_low_start"></label>
+        <label class="field"><span>Low until</span><input type="time" id="tp-grid_tariff_low_end"></label>
+        <label class="field"><span>Peak from</span><input type="time" id="tp-grid_tariff_high_start"></label>
+        <label class="field"><span>Peak until</span><input type="time" id="tp-grid_tariff_high_end"></label>
+      </details>
+      <label class="field"><span>Note</span>
+        <input type="text" id="tp-note" placeholder="e.g. Elektrus rates from the 2026-11-30 sheet"></label>
+      <button type="button" class="btn-secondary full" id="tp-save-btn">Save tariff period</button>
+      <div id="tp-result"></div>
+    </details>
+
     <!-- For the questions the charts do not answer. Read-only: the connection
          behind it is opened mode=ro, so a write is refused by SQLite itself
          rather than by this page being careful. -->

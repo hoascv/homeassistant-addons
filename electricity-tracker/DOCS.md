@@ -734,10 +734,15 @@ Hours earlier than the first recorded period use whatever the Configuration
 tab currently says, which is what the add-on did everywhere before periods
 existed. With no periods recorded, nothing changes.
 
-Periods are managed over the API — `GET /api/tariff-periods` lists them
-along with the settings used as the fallback, `POST` records or corrects one
-(same date upserts), `DELETE /api/tariff-periods/<date>` removes it. There is
-no settings UI for them yet.
+**Settings → Tariff history** shows what has been recorded and takes a new
+change: the date it took effect, whichever rates changed, and a note to
+remind you where the figures came from. Leave a box empty and that rate keeps
+falling through to the Configuration tab.
+
+The same thing is available over the API — `GET /api/tariff-periods` lists
+the periods and the fallback settings, `POST` records or corrects one (the
+same date upserts rather than adding a second row), and
+`DELETE /api/tariff-periods/<date>` removes one.
 
 A period only overrides the fields it sets, so recording a single changed
 rate leaves the rest alone.

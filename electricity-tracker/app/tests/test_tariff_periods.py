@@ -218,3 +218,122 @@ def test_the_pricing_path_is_unchanged_when_no_periods_are_recorded(conn):
     opts = {**BASE, "grid_tariff_high": 0.2965}
     assert _price_at(conn, "2026-12-15T18:00:00", opts) == pytest.approx(
         (0.50 + 0.2965 + 0.105 + 0.008) * 1.25, abs=1e-4)   # the endpoint rounds to 4 decimals
+
+
+# --- the list-valued fields, found in review -------------------------------
+#
+# [1, 2, 3] was coerced with str() to "[1, 2, 3]". _parse_int_set then read
+# that as {2}, because "[1" and "3]" both fail int() and are swallowed, so
+# the period recorded "peak rate on Tuesdays" and the API reported success.
+# Silently wrong prices is the failure this feature exists to remove.
+
+def test_a_list_of_weekdays_is_stored_so_it_reads_back(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_weekdays": [1, 2, 3]})
+    assert res.status_code == 200
+    stored = res.get_json()["periods"][0]["grid_tariff_high_weekdays"]
+    assert electricityapp._parse_int_set(stored) == {1, 2, 3}
+
+
+def test_a_list_of_months_survives_the_round_trip(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_months": [1, 2, 12]})
+    stored = res.get_json()["periods"][0]["grid_tariff_high_months"]
+    assert electricityapp._parse_int_set(stored) == {1, 2, 12}
+
+
+def test_a_comma_separated_string_still_works(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_weekdays": "1,2,3"})
+    assert electricityapp._parse_int_set(
+        res.get_json()["periods"][0]["grid_tariff_high_weekdays"]) == {1, 2, 3}
+
+
+def test_an_empty_weekday_list_means_every_day(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_weekdays": ""})
+    assert res.status_code == 200
+    assert res.get_json()["periods"][0]["grid_tariff_high_weekdays"] == ""
+
+
+def test_a_weekday_that_is_not_a_number_is_refused(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_weekdays": "mon,tue"})
+    assert res.status_code == 400
+
+
+def test_a_weekday_field_that_is_not_a_list_or_string_is_refused(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_weekdays": {"mon": 1}})
+    assert res.status_code == 400
+
+
+def test_a_band_window_has_to_be_a_time(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_start": "evening"})
+    assert res.status_code == 400
+
+
+def test_a_band_window_is_accepted_as_hh_mm(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_high_start": "17:00"})
+    assert res.status_code == 200
+    assert res.get_json()["periods"][0]["grid_tariff_high_start"] == "17:00"
+
+
+def test_a_twenty_five_hour_clock_is_refused(client):
+    res = client.post("/api/tariff-periods",
+                      json={"valid_from": "2027-01-01", "grid_tariff_low_end": "25:00"})
+    assert res.status_code == 400
+
+
+def test_a_recorded_weekday_list_actually_narrows_the_peak_band(conn):
+    # End to end: the stored string has to be the shape the band reader wants,
+    # or the period prices Tuesdays only and nobody finds out.
+    conn.execute(
+        "INSERT INTO tariff_periods (valid_from, grid_tariff_high, "
+        "grid_tariff_high_weekdays, created_at) VALUES (?, ?, ?, ?)",
+        ("2027-01-01", 0.668, "1,2,3,4,5", "x"))
+    conn.commit()
+    at = electricityapp.tariff_resolver(BASE, electricityapp.load_tariff_periods(conn))
+    monday = datetime(2027, 1, 4, 18)
+    saturday = datetime(2027, 1, 2, 18)
+    assert electricityapp._grid_tariff_band(monday, at(monday)) == "high"
+    assert electricityapp._grid_tariff_band(saturday, at(saturday)) == "normal"
+
+
+# --- the settings panel ----------------------------------------------------
+#
+# No JS runner in this suite, so these assert the wiring exists rather than
+# that it behaves: an id present in the markup and absent from the script is
+# a dead control, which is what this page had before the handlers landed.
+
+def _asset(name):
+    import pathlib
+    return (pathlib.Path(electricityapp.__file__).parent / name).read_text()
+
+
+def test_every_tariff_input_the_script_reads_exists_in_the_page():
+    page = _asset("templates/index.html")
+    for field, _label in [(f, None) for f in electricityapp.TARIFF_FIELDS]:
+        if field.endswith(("_weekdays", "_months")):
+            continue  # not exposed in the form; the API still takes them
+        assert f'id="tp-{field}"' in page, field
+    assert 'id="tp-valid-from"' in page
+    assert 'id="tp-save-btn"' in page
+    assert 'id="tariff-periods-list"' in page
+
+
+def test_the_save_button_and_the_list_are_wired_up():
+    script = _asset("static/app.js")
+    assert "wireTariffPeriodForm" in script
+    assert "loadTariffPeriods" in script
+    assert 'fetch("api/tariff-periods"' in script
+    assert 'method: "DELETE"' in script
+
+
+def test_the_form_sends_only_the_fields_that_were_filled_in():
+    # An empty box means "unchanged", not zero — a period overrides only what
+    # it records.
+    script = _asset("static/app.js")
+    assert 'if (value !== "") payload[field] = Number(value);' in script

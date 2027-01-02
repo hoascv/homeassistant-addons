@@ -4,6 +4,7 @@ import hmac
 import html
 import io
 import json
+import re
 import os
 import signal
 import sqlite3
@@ -549,6 +550,9 @@ def _price_rows(conn, start_local, end_local, price_area):
 # Every field a tariff period may override. Anything absent from a period
 # falls through to the add-on's current settings, so a period can record just
 # the one rate that changed.
+# A band window, as the config and the <input type="time"> both spell it.
+_HHMM = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+
 TARIFF_FIELDS = (
     "grid_tariff_low", "grid_tariff_normal", "grid_tariff_high",
     "grid_tariff_low_start", "grid_tariff_low_end",
@@ -3881,8 +3885,28 @@ def api_put_tariff_period():
         if field not in body or body[field] is None:
             continue
         raw = body[field]
-        if field.endswith(("_start", "_end", "_weekdays", "_months")):
-            values[field] = str(raw)
+        if field.endswith(("_weekdays", "_months")):
+            # Stored as the comma-separated string _parse_int_set reads, but a
+            # list is the natural JSON shape and was being accepted by way of
+            # str(): [1, 2, 3] became "[1, 2, 3]", of which only the 2 parsed,
+            # and the period then claimed the peak rate applied on Tuesdays
+            # only — wrong prices, reported as success. Silent mis-parsing is
+            # the failure this whole feature exists to remove, so anything
+            # that would not round-trip is refused.
+            text = (",".join(str(part) for part in raw)
+                    if isinstance(raw, (list, tuple)) else raw)
+            if not isinstance(text, str):
+                return jsonify({"error": f"{field} must be a list or a comma-separated string"}), 400
+            parts = [part.strip() for part in text.split(",") if part.strip()]
+            for part in parts:
+                if not part.isdigit():
+                    return jsonify({"error": f"{field} must be whole numbers, not {part!r}"}), 400
+            values[field] = ",".join(parts)
+            continue
+        if field.endswith(("_start", "_end")):
+            if not isinstance(raw, str) or not _HHMM.fullmatch(raw.strip()):
+                return jsonify({"error": f"{field} must be a HH:MM time"}), 400
+            values[field] = raw.strip()
             continue
         try:
             values[field] = float(raw)
