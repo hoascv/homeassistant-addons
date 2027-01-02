@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.66.0
+
+- **Cost per egg, by year.** The Finances tab could say what the eggs were
+  worth — eggs eaten at the supermarket price, which is Est. savings — but
+  never what they cost. Only one of those two numbers can tell you the hens
+  are not paying for themselves, and it was the missing one, so the tab only
+  ever reported good news.
+
+  Each calendar year now shows what went out, how many eggs were laid, the
+  cost of one, and whether that beats the shop.
+
+  Costs are `expense.cost`, the same definition the tiles and both money
+  charts already use, so the four cannot disagree about what went out. Feed
+  logged as a feeding is not counted: that entry records the birds being fed,
+  and only the expense says what was paid — counting both would charge the
+  feed twice.
+
+  Eggs used, sold, given away or broken do not reduce the count. The question
+  is what a laid egg cost to produce, not how many are left.
+
+  A year with costs but no eggs yet reports no cost per egg rather than
+  0.00, which would read as free eggs rather than as no eggs.
+
 ## 1.65.0
 
 - **Broken eggs and count corrections can be logged.** Until now the only

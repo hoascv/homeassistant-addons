@@ -82,7 +82,7 @@ except ImportError as e:
     SKLEARN_AVAILABLE = False
     SKLEARN_ERROR = str(e)
 
-APP_VERSION = "1.65.0"  # keep in sync with the "version" field in config.yaml
+APP_VERSION = "1.66.0"  # keep in sync with the "version" field in config.yaml
 
 DB_PATH = os.environ.get("COOP_DB_PATH", "/data/coop.db")
 OPTIONS_PATH = os.environ.get("COOP_OPTIONS_PATH", "/data/options.json")
@@ -2325,6 +2325,64 @@ def api_trends_daily():
     result["birds"] = sum(get_flock_counts().values())
     result["impossible"] = impossible_days(result["eggs_per_day"], result["birds"])
     return jsonify(result)
+
+
+def egg_cost_by_year(conn, shop_price):
+    """What an egg actually cost, per calendar year.
+
+    Expenses divided by eggs laid. The app could say what the eggs were worth
+    — eggs eaten times the shop price — but never what they cost, which is the
+    half of the question that decides whether keeping hens pays.
+
+    Costs are `expense.cost`, the same definition the Finances tiles and both
+    money charts use, so the four cannot disagree about what went out. Feed
+    logged as a feeding is not a cost here: it is a record of the birds being
+    fed, and only the expense entry says what was paid.
+
+    A year with no eggs yet has no cost per egg. Dividing by nothing would
+    report infinity, and reporting 0.00 would be worse — it would read as free
+    eggs rather than as no eggs.
+    """
+    rows = conn.execute(
+        """
+        SELECT substr(ts, 1, 4) AS year,
+               COALESCE(SUM(CASE WHEN type = 'egg' THEN count END), 0) AS eggs,
+               COALESCE(SUM(CASE WHEN type = 'expense' THEN cost END), 0) AS costs
+        FROM logs
+        WHERE type IN ('egg', 'expense')
+        GROUP BY year
+        ORDER BY year DESC
+        """
+    ).fetchall()
+
+    out = []
+    for row in rows:
+        eggs = int(row["eggs"] or 0)
+        costs = float(row["costs"] or 0.0)
+        if not eggs and not costs:
+            continue
+        per_egg = round(costs / eggs, 2) if eggs else None
+        out.append({
+            "year": row["year"],
+            "eggs": eggs,
+            "costs": round(costs, 2),
+            "cost_per_egg": per_egg,
+            "shop_price": shop_price,
+            # Only a comparison when there is something to compare. None here
+            # means "not enough laid yet", which a bare False would hide.
+            "cheaper_than_shop": None if per_egg is None else per_egg < shop_price,
+            "vs_shop": None if per_egg is None else round(per_egg - shop_price, 2),
+        })
+    return out
+
+
+@app.route("/api/egg-cost-by-year")
+def api_egg_cost_by_year():
+    """Cost per egg for each year, against what the shop charges."""
+    return jsonify({
+        "years": egg_cost_by_year(get_db(), get_supermarket_egg_price()),
+        "shop_price": get_supermarket_egg_price(),
+    })
 
 
 @app.route("/api/trends/daily-money")
