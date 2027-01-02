@@ -357,6 +357,14 @@ def init_db():
             session_energy_kwh REAL,       -- resets at the start of each charging session
             total_power_w REAL,
             reason_for_no_current INTEGER, -- Easee's reasonForNoCurrent code, when it gave one
+            -- When Easee last refreshed the reading, as distinct from when we
+            -- polled it. The observations endpoint serves last known values,
+            -- so for an idle charger these are hours apart, and a row that
+            -- recorded only the poll time asserted a measurement at a moment
+            -- nothing was measured. Nullable: rows written before 1.26.0 have
+            -- no honest value and backfilling the poll time would manufacture
+            -- exactly the claim this column exists to expose.
+            observed_at TEXT,
             fetched_at TEXT NOT NULL,
             PRIMARY KEY (ts_utc, charger_id)
         )
@@ -431,6 +439,10 @@ def _migrate_columns(conn):
         # release genuinely have no reason recorded, and inventing 0 ("nothing
         # wrong") for them would assert something never observed.
         conn.execute("ALTER TABLE easee_samples ADD COLUMN reason_for_no_current INTEGER")
+    if "observed_at" not in easee_cols:
+        # Added in 1.26.0, alongside the longer window for idle readings. Left
+        # NULL for older rows for the same reason as above.
+        conn.execute("ALTER TABLE easee_samples ADD COLUMN observed_at TEXT")
 
 
 # --- Price calculation ---
@@ -1420,8 +1432,9 @@ def sync_easee(conn, options, now=None):
     ts = _now_iso()
     conn.execute(
         "INSERT OR REPLACE INTO easee_samples "
-        "(ts_utc, charger_id, status, session_energy_kwh, total_power_w, reason_for_no_current, fetched_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "(ts_utc, charger_id, status, session_energy_kwh, total_power_w, "
+        "reason_for_no_current, observed_at, fetched_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
             ts,
             charger_id,
@@ -1429,6 +1442,11 @@ def sync_easee(conn, options, now=None):
             state["session_energy_kwh"],
             state["total_power_w"],
             state.get("reason_for_no_current"),
+            # The stamp Easee gave, not the one we made up. For an idle
+            # charger accepted under the six-hour window these differ by
+            # hours, and without this the row would claim a measurement that
+            # was never taken, with nothing able to contradict it.
+            observed_at.isoformat(),
             ts,
         ),
     )

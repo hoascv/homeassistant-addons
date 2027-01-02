@@ -1050,3 +1050,35 @@ def test_a_stored_idle_reading_keeps_the_card_current(conn, monkeypatch):
     # the reading is what stops the card reporting a dead poll.
     _poll(conn, monkeypatch, _reading(0.0, "COMPLETED", 31))
     assert electricityapp._get_app_state(conn, "last_easee_sync") is not None
+
+
+def test_a_sample_records_when_easee_observed_it_not_when_we_polled(conn, monkeypatch):
+    # The six-hour window is only safe if the row says how old the reading
+    # really was. Storing an hours-old observation under the poll time would
+    # assert a measurement at a moment nothing was measured, and no column
+    # could contradict it.
+    _poll(conn, monkeypatch, _reading(0.0, "COMPLETED", 31))
+    row = conn.execute("SELECT ts_utc, observed_at FROM easee_samples").fetchone()
+    polled = datetime.fromisoformat(row["ts_utc"])
+    observed = datetime.fromisoformat(row["observed_at"])
+    gap_minutes = (polled - observed).total_seconds() / 60
+    assert 30 <= gap_minutes <= 32
+
+
+def test_a_fresh_sample_records_its_observation_stamp_too(conn, monkeypatch):
+    _poll(conn, monkeypatch, _reading(7200.0, "CHARGING", 3))
+    row = conn.execute("SELECT ts_utc, observed_at FROM easee_samples").fetchone()
+    assert row["observed_at"] is not None
+    assert row["observed_at"] != row["ts_utc"]
+
+
+def test_the_age_of_a_stored_reading_is_recoverable_from_the_row(conn, monkeypatch):
+    # The property the column exists for: a query can tell an idle charger
+    # that stopped reporting from one that is merely quiet.
+    _poll(conn, monkeypatch, _reading(0.0, "COMPLETED", 300))
+    stale = conn.execute(
+        "SELECT COUNT(*) AS n FROM easee_samples "
+        "WHERE observed_at IS NOT NULL "
+        "AND (julianday(ts_utc) - julianday(observed_at)) * 86400 > 900"
+    ).fetchone()["n"]
+    assert stale == 1

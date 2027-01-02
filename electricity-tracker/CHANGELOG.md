@@ -45,6 +45,16 @@
   minutes; idle ones are accepted for six hours, past which the charger is
   not reporting at all and the gap is the honest record.
 
+  Samples now also record **when Easee observed the reading**, separately
+  from when it was polled. Without that the wider window would be bought by
+  putting a fiction in the history: an idle reading refreshed five hours ago
+  stored under the current timestamp, claiming a measurement at a moment
+  nothing was measured, with no column able to contradict it. The two stamps
+  are hours apart for a quiet charger, and the gap between them is what
+  distinguishes one that has stopped reporting from one that is simply
+  parked. Older rows stay NULL — backfilling the poll time would manufacture
+  exactly the claim the column exists to expose.
+
 ## 1.25.0
 
 - **A charge that runs past midnight is now drawn on both days.** A session
