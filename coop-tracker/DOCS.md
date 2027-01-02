@@ -937,3 +937,19 @@ once both Home Assistant and the add-on are back up.
 - Requires the add-on's `homeassistant_api` permission (already granted
   in `config.yaml`), which lets it call Home Assistant's `notify` service
   directly — no long-lived access token setup needed on your end.
+
+
+### Cost per egg
+
+Est. savings prices the eggs you ate at what the supermarket charges. **Cost
+per egg** is the other half of that sum: everything logged as an expense in a
+year, divided by the eggs laid in it, next to the shop price so you can see
+which way the flock is going.
+
+Feed logged as a feeding does not count — that entry says the birds were fed,
+not what was paid. Log the sack as an expense and it counts once.
+
+Eggs used, sold, given away or broken do not reduce the number laid. The
+question is what producing an egg cost, not how many are left in the bowl.
+
+A year with expenses but no eggs yet shows no figure rather than zero.

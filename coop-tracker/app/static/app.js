@@ -57,8 +57,46 @@ function fmtMoney(value) {
   return cfg.position === "suffix" ? `${formatted} ${cfg.symbol}` : `${cfg.symbol}${formatted}`;
 }
 
+// What an egg cost, per year, against the shop price. Est. savings prices the
+// eggs at what the shop charges; this is the other half of that sum, and the
+// only one that can say the hens are not paying for themselves.
+async function loadEggCostByYear() {
+  const box = document.getElementById("egg-cost-years");
+  if (!box) return;
+  try {
+    const res = await fetch("api/egg-cost-by-year");
+    const data = await res.json();
+    const years = data.years || [];
+    if (!years.length) {
+      box.innerHTML = '<p class="muted">Nothing logged yet.</p>';
+      return;
+    }
+    box.innerHTML = years.map((row) => {
+      let verdict;
+      if (row.cost_per_egg === null) {
+        // Costs but no eggs. Saying "free" would be the opposite of the truth.
+        verdict = '<span class="muted">no eggs laid yet</span>';
+      } else {
+        const cls = row.cheaper_than_shop ? "stat-positive" : "stat-negative";
+        const word = row.cheaper_than_shop ? "cheaper" : "dearer";
+        verdict = `<span class="${cls}">${fmtMoney(Math.abs(row.vs_shop))} ${word} than the shop</span>`;
+      }
+      const each = row.cost_per_egg === null ? "–" : fmtMoney(row.cost_per_egg);
+      return `<div class="egg-cost-row">
+        <span class="egg-cost-year">${escapeHtml(row.year)}</span>
+        <span class="egg-cost-each">${each} <span class="muted">an egg</span></span>
+        <span class="egg-cost-detail muted">${row.eggs} eggs · ${fmtMoney(row.costs)} spent</span>
+        <span class="egg-cost-verdict">${verdict}</span>
+      </div>`;
+    }).join("");
+  } catch (err) {
+    box.innerHTML = '<p class="muted">Could not load cost per egg.</p>';
+  }
+}
+
 async function loadSummary() {
   loadFerment();
+  loadEggCostByYear();
   const monthParam = `${financeYear}-${String(financeMonth).padStart(2, "0")}`;
   const res = await fetch(`api/summary?month=${monthParam}`);
   const data = await res.json();

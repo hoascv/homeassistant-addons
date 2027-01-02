@@ -1416,3 +1416,44 @@ img.chicken-avatar {
   border-radius: 999px; border: 1px solid var(--border);
   background: var(--bg); color: inherit;
 }
+
+/* Cost per egg, by year. A row per year rather than tiles: the comparison
+   that matters is this year against last, and tiles put them side by side
+   with no way to read down the column. */
+.egg-cost-years {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.egg-cost-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.15rem 0.75rem;
+  padding: 0.5rem 0.65rem;
+  /* --surface-2 is not a variable in this stylesheet, whatever its use
+     elsewhere suggests. --bg sits behind the card in both themes and reads
+     as the recessed tile this wants to be. */
+  background: var(--bg);
+  border-radius: 8px;
+}
+
+.egg-cost-year {
+  font-weight: 600;
+  grid-row: span 2;
+  align-self: center;
+}
+
+.egg-cost-each {
+  font-variant-numeric: tabular-nums;
+}
+
+.egg-cost-detail,
+.egg-cost-verdict {
+  font-size: 0.85rem;
+}
+
+.egg-cost-verdict {
+  grid-column: 2;
+}
