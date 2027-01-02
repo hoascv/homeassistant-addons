@@ -720,3 +720,29 @@ Deleting a trip removes the annotation only. The charging itself is untouched.
   endpoint (start/stop/pause/resume/set current). Your own charging schedule,
   the Easee app, and any smart-charging settings you already have are
   completely unaffected by installing this.
+
+
+### When tariffs change
+
+Network tariffs change on a date, and the add-on records that rather than
+pretending today's rates always applied. A tariff period says what was in
+force from a given day; every hour is priced at the newest period that had
+begun by then, so last winter's bill is not recalculated at this winter's
+rates.
+
+Hours earlier than the first recorded period use whatever the Configuration
+tab currently says, which is what the add-on did everywhere before periods
+existed. With no periods recorded, nothing changes.
+
+**Settings → Tariff history** shows what has been recorded and takes a new
+change: the date it took effect, whichever rates changed, and a note to
+remind you where the figures came from. Leave a box empty and that rate keeps
+falling through to the Configuration tab.
+
+The same thing is available over the API — `GET /api/tariff-periods` lists
+the periods and the fallback settings, `POST` records or corrects one (the
+same date upserts rather than adding a second row), and
+`DELETE /api/tariff-periods/<date>` removes one.
+
+A period only overrides the fields it sets, so recording a single changed
+rate leaves the rest alone.

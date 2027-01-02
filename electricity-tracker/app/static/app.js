@@ -1738,8 +1738,122 @@ function wireChartToggles() {
   });
 }
 
+// --- Tariff history ---------------------------------------------------------
+//
+// Tariffs change on a date. Recording that is what keeps last winter priced at
+// last winter's rates instead of being recalculated at this year's, which is
+// what happened the first time a rate actually moved.
+
+const TARIFF_NUMERIC = [
+  ["grid_tariff_low", "Grid, low"],
+  ["grid_tariff_normal", "Grid, normal"],
+  ["grid_tariff_high", "Grid, peak"],
+  ["transmission_tariff", "Transmission"],
+  ["electricity_tax", "Elafgift"],
+  ["supplier_markup", "Markup"],
+  ["vat_rate", "VAT"],
+];
+const TARIFF_WINDOWS = [
+  "grid_tariff_low_start", "grid_tariff_low_end",
+  "grid_tariff_high_start", "grid_tariff_high_end",
+];
+
+function renderTariffPeriods(body) {
+  const list = document.getElementById("tariff-periods-list");
+  if (!list) return;
+  const periods = body.periods || [];
+  if (!periods.length) {
+    list.innerHTML = '<p class="muted">No tariff changes recorded. Every hour is '
+      + "priced at what the Configuration tab says now.</p>";
+    return;
+  }
+  const rows = periods.map((period) => {
+    const parts = TARIFF_NUMERIC
+      .filter(([field]) => period[field] !== undefined)
+      .map(([field, label]) => `${label} ${period[field]}`);
+    TARIFF_WINDOWS.forEach((field) => {
+      if (period[field] !== undefined) parts.push(`${field.replace(/_/g, " ")} ${period[field]}`);
+    });
+    const detail = parts.length ? parts.join(" · ") : "nothing recorded";
+    const note = period.note ? `<br><span class="muted">${escapeHtml(period.note)}</span>` : "";
+    return `<li><strong>From ${escapeHtml(period.valid_from)}</strong> — ${escapeHtml(detail)}${note}
+      <button type="button" class="btn-link tp-delete" data-date="${escapeHtml(period.valid_from)}">Remove</button></li>`;
+  });
+  list.innerHTML = `<ul class="tariff-periods">${rows.join("")}</ul>`;
+  list.querySelectorAll(".tp-delete").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      await fetch(`api/tariff-periods/${encodeURIComponent(btn.dataset.date)}`, { method: "DELETE" });
+      loadTariffPeriods();
+    });
+  });
+}
+
+async function loadTariffPeriods() {
+  const list = document.getElementById("tariff-periods-list");
+  if (!list) return;
+  try {
+    const res = await fetch("api/tariff-periods");
+    renderTariffPeriods(await res.json());
+  } catch (err) {
+    list.innerHTML = '<p class="muted">Could not load the tariff history.</p>';
+  }
+}
+
+function wireTariffPeriodForm() {
+  const btn = document.getElementById("tp-save-btn");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const out = document.getElementById("tp-result");
+    const validFrom = document.getElementById("tp-valid-from").value;
+    if (!validFrom) {
+      out.innerHTML = '<p class="muted">Pick the date the change took effect.</p>';
+      return;
+    }
+    // Only fields actually filled in are sent: a period overrides what it
+    // records and leaves the rest to fall through to the settings, so an
+    // empty box has to mean "unchanged", not zero.
+    const payload = { valid_from: validFrom };
+    TARIFF_NUMERIC.forEach(([field]) => {
+      const value = document.getElementById(`tp-${field}`).value.trim();
+      if (value !== "") payload[field] = Number(value);
+    });
+    TARIFF_WINDOWS.forEach((field) => {
+      const value = document.getElementById(`tp-${field}`).value.trim();
+      if (value !== "") payload[field] = value;
+    });
+    const note = document.getElementById("tp-note").value.trim();
+    if (note) payload.note = note;
+    if (Object.keys(payload).length <= 1) {
+      out.innerHTML = '<p class="muted">Fill in at least one rate.</p>';
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const res = await fetch("api/tariff-periods", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        out.innerHTML = '<p>Saved. Costs are recalculated from it the next time a chart loads.</p>';
+        renderTariffPeriods(data);
+      } else {
+        out.innerHTML = `<p class="muted">${escapeHtml(data.error || "Could not save that.")}</p>`;
+      }
+    } catch (err) {
+      out.innerHTML = '<p class="muted">Could not reach the add-on.</p>';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
 function init() {
   wireSettingsSheet();
+  wireTariffPeriodForm();
+  loadTariffPeriods();
   wireChartToggles();
   wireChartExpansion();
   wireTabs();
